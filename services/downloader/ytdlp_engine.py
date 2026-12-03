@@ -1,6 +1,7 @@
 """
 Tezkor va yuqori sifatli media yuklash dvigateli (yt-dlp).
-Instagram, TikTok va YouTube dan 1080p Full HD sifatda video va 192kbps MP3 audio yuklaydi.
+Instagram, TikTok, YouTube, Facebook, X, Reddit va boshqa platformalardan
+1080p Full HD sifatda video va 192kbps MP3 audio yuklaydi.
 """
 import logging
 import os
@@ -16,6 +17,25 @@ from services.downloader.media_probe import (
 
 log = logging.getLogger("downloader")
 
+# Bu xatolarda boshqa YouTube klientlarini qayta urinish foydasiz — darhol failover'ga o'tiladi
+_FATAL_YT_MARKERS = (
+    "video unavailable",
+    "this video is unavailable",
+    "private video",
+    "video has been removed",
+    "sign in to confirm",
+    "members-only",
+    "join this channel",
+    "copyright claim",
+    "account associated with this video has been terminated",
+    "premieres in",
+)
+
+
+def _is_fatal_yt_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    return any(marker in msg for marker in _FATAL_YT_MARKERS)
+
 
 def get_base_ydl_opts(
     outtmpl: str,
@@ -23,9 +43,7 @@ def get_base_ydl_opts(
 ) -> Dict[str, Any]:
     """
     Umumiy barqarorlik va yuqori tezlik parametrlari.
-    Eslatma: YouTube uchun `player_client` ni majburiy android/ios qilib qo'ymaymiz,
-    chunki yt-dlp 2026+ da standart klientlar (web/visionos + node/deno JS runtime)
-    403 xatosiz barcha 1080p va audio oqimlarini beradi.
+    YouTube uchun standart klientlar + Node/Deno JS runtime ishlatiladi.
     """
     opts: Dict[str, Any] = {
         "outtmpl": outtmpl,
@@ -34,7 +52,7 @@ def get_base_ydl_opts(
         "no_warnings": True,
         "concurrent_fragment_downloads": 8,
         "socket_timeout": 25,
-        "retries": 3,
+        "retries": 2,
         "no_check_certificates": True,
         "js_runtimes": {"deno": {}, "node": {}},
         "http_headers": {
@@ -54,7 +72,7 @@ def get_base_ydl_opts(
     return opts
 
 
-def _is_youtube_url(url: str) -> bool:
+def is_youtube_url(url: str) -> bool:
     low = url.lower()
     return "youtube.com" in low or "youtu.be" in low
 
@@ -68,10 +86,10 @@ def download_video_file(
     """
     outtmpl = str(outdir / "%(id)s.%(ext)s")
 
-    # YouTube bo'lsa avval standart klient, xato bersa zaxira klientlar bilan urinish
+    # YouTube bo'lsa avval standart klient, faqat texnik xatoda 1 marta web/mweb bilan urinish
     client_attempts: List[Optional[List[str]]] = [None]
-    if _is_youtube_url(url):
-        client_attempts = [None, ["web", "mweb"], ["tv_embedded", "web_safari"]]
+    if is_youtube_url(url):
+        client_attempts = [None, ["web", "mweb"]]
 
     last_err: Optional[Exception] = None
     info: Optional[Dict[str, Any]] = None
@@ -101,6 +119,8 @@ def download_video_file(
         except Exception as e:
             last_err = e
             log.warning("Video yuklash urinishi (clients=%s) xato: %s", clients, e)
+            if _is_fatal_yt_error(e):
+                break
 
     if info is None:
         if last_err:
@@ -131,13 +151,13 @@ def download_video_file(
 def download_audio_file(url: str, outdir: Path) -> Tuple[Dict[str, Any], Path]:
     """
     Audioni to'liq va toza MP3 formatda tez yuklaydi (192 kbps).
-    YouTube 403/SABR xatolariga qarshi avtomatik zaxira klientlar bilan ishlaydi.
+    Fatal YouTube xatolarida (unavailable/bot-check) ortiqcha kutmasdan darhol failover'ga o'tadi.
     """
     outtmpl = str(outdir / "%(id)s.%(ext)s")
 
     client_attempts: List[Optional[List[str]]] = [None]
-    if _is_youtube_url(url):
-        client_attempts = [None, ["web", "mweb"], ["tv_embedded", "web_safari"]]
+    if is_youtube_url(url):
+        client_attempts = [None, ["web", "mweb"]]
 
     last_err: Optional[Exception] = None
     info: Optional[Dict[str, Any]] = None
@@ -157,6 +177,8 @@ def download_audio_file(url: str, outdir: Path) -> Tuple[Dict[str, Any], Path]:
         except Exception as e:
             last_err = e
             log.warning("Audio yuklash urinishi (clients=%s) xato: %s", clients, e)
+            if _is_fatal_yt_error(e):
+                break
 
     if info is None:
         if last_err:
@@ -178,7 +200,7 @@ def download_audio_file(url: str, outdir: Path) -> Tuple[Dict[str, Any], Path]:
 def search_youtube_videos(query: str, count: int = 5) -> List[Dict[str, Any]]:
     """
     YouTube bo'yicha musiqa qidirish.
-    Natijalar ro'yxatini qaytaradi (source, id, title, artist, duration, url).
+    Natijalar ro'yxatini qaytaradi (source, id, title, artist, duration, url, rank).
     """
     opts = get_base_ydl_opts("%(id)s.%(ext)s")
     opts["extract_flat"] = True
@@ -188,7 +210,7 @@ def search_youtube_videos(query: str, count: int = 5) -> List[Dict[str, Any]]:
         data = ydl.extract_info(f"ytsearch{count}:{query}", download=False)
 
     results: List[Dict[str, Any]] = []
-    for entry in (data or {}).get("entries", []):
+    for idx, entry in enumerate((data or {}).get("entries", [])):
         if not entry or not entry.get("id"):
             continue
         vid_id = entry["id"]
@@ -199,5 +221,6 @@ def search_youtube_videos(query: str, count: int = 5) -> List[Dict[str, Any]]:
             "artist": (entry.get("uploader") or entry.get("channel") or "").strip(),
             "duration": int(entry.get("duration") or 0),
             "url": f"https://www.youtube.com/watch?v={vid_id}",
+            "rank": idx,
         })
     return results
