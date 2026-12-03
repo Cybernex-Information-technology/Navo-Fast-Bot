@@ -1,18 +1,18 @@
 """
-Musiqa bilan ishlash bo'limi (@SongFastBot uslubida):
-- Nom bo'yicha qidiruv (5 ta variant)
-- Videodan to'liq original MP3 qo'shiqni topib berish (Shazam AI orqali)
-- Ovozli xabar (voice) yoki audio fayllardan musiqani aniqlash
-- Hech qachon eskirmaydigan tugmalar (direct callback)
+Musiqa bilan ishlash bo'limi (@SongFastBot darajasida va undan tezroq):
+- Nom yoki ijrochi bo'yicha qidiruv (Hitmotop + YouTube parallel qidiruv, 5 ta variant)
+- Videodan to'liq original MP3 qo'shiqni topib berish (ko'p bosqichli Shazam AI + Hitmotop/YouTube)
+- Ovozli xabar (voice) yoki audio/video fayllardan musiqani aniqlash
+- Zaxira (failover) tizimi: bitta manba ishlamasa avtomatik ikkinchi manbadan yuklaydi
 """
 import asyncio
+import html
 import logging
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from aiogram import Bot, F, Router
 from aiogram.types import CallbackQuery, FSInputFile, Message
-import yt_dlp
 
 from core.config import (
     BOT_USERNAME,
@@ -22,10 +22,16 @@ from core.config import (
     TEAM_NAME,
 )
 from core.database import Database
-from core.fun_phrases import FUN_PHRASES, get_random_phrase
+from core.fun_phrases import FUN_PHRASES
 from services.bot.keyboards.inline import make_promo_keyboard
 from services.downloader.cleaner import temporary_directory
-from services.downloader.ytdlp_engine import download_audio_file, search_youtube_videos
+from services.downloader.music_provider import (
+    download_hitmotop_mp3,
+    download_track_with_fallback,
+    find_full_song_candidates,
+    search_music_tracks,
+)
+from services.downloader.ytdlp_engine import download_audio_file
 from services.recognizer.search_service import build_search_response
 from services.recognizer.shazam_service import is_generic_audio, recognize_track
 
@@ -42,7 +48,7 @@ async def animate_audio_progress(status_msg: Message, task: asyncio.Task):
     idx = 0
     while not task.done():
         try:
-            await asyncio.wait({task}, timeout=2.5)
+            await asyncio.wait({task}, timeout=2.8)
             if task.done():
                 break
             idx += 1
@@ -52,73 +58,88 @@ async def animate_audio_progress(status_msg: Message, task: asyncio.Task):
 
 
 async def process_music_search(message: Message, query: str):
-    """Qo'shiq nomi bo'yicha YouTube qidiruv."""
+    """Qo'shiq yoki ijrochi nomi bo'yicha ko'p manbali tezkor qidiruv."""
     status = await message.answer("🔎 Qo'shiq qidirilmoqda...")
     try:
-        results = await asyncio.to_thread(search_youtube_videos, query, 5)
+        results = await search_music_tracks(query, limit=5)
     except Exception as e:
         log.exception("Qidiruvda xatolik: %s", e)
         await status.edit_text("⚠️ Qidirish jarayonida xatolik yuz berdi. Qaytadan urinib ko'ring.")
         return
 
     if not results:
-        await status.edit_text("😕 Hech narsa topilmadi. Qo'shiq yoki ijrochi nomini boshqacha yozib ko'ring.")
+        await status.edit_text(
+            "😕 Hech narsa topilmadi.\n"
+            "Qo'shiq yoki ijrochi nomini biroz boshqacha yozib ko'ring."
+        )
         return
 
-    text, keyboard = build_search_response(query, results)
+    text, keyboard = await build_search_response(query, results)
     await status.edit_text(text, parse_mode="HTML", reply_markup=keyboard)
 
 
-async def send_full_mp3(
+async def send_track_mp3(
     message: Message,
-    url: str,
+    track: Dict[str, Any],
     user_id: int,
-    title: Optional[str] = None,
-    artist: Optional[str] = None,
-):
-    """MP3 faylni xavfsiz yuklab olib, foydalanuvchiga yuborish."""
-    # 1. Keshni tekshirish
-    cached = await Database.get_cached_media(url, "audio")
+    cache_key_url: Optional[str] = None,
+) -> bool:
+    """
+    Tanlangan qo'shiqning to'liq MP3 faylini yuklab olib yuborish.
+    Asosiy manba xato bersa, avtomatik zaxira manbadan yuklaydi.
+    """
+    url = track.get("url", "")
+    title = track.get("title") or ""
+    artist = track.get("artist") or ""
+    cache_url = cache_key_url or url
     keyboard = make_promo_keyboard()
 
-    if cached:
-        file_id, extra = cached
-        try:
-            await message.answer_audio(
-                audio=file_id,
-                title=title or (extra.get("title") if extra else None),
-                performer=artist or (extra.get("artist") if extra else None),
-                caption=AUDIO_CAPTION,
-                reply_markup=keyboard,
-            )
-            await Database.increment_user_downloads(user_id, "audio")
-            return
-        except Exception as e:
-            log.warning("Keshdagi audio yuborilmadi: %s", e)
+    # 1. Keshni tekshirish
+    if cache_url:
+        cached = await Database.get_cached_media(cache_url, "audio")
+        if cached:
+            file_id, extra = cached
+            if file_id:
+                try:
+                    await message.answer_audio(
+                        audio=file_id,
+                        title=title or (extra.get("title") if extra else None),
+                        performer=artist or (extra.get("artist") if extra else None),
+                        caption=AUDIO_CAPTION,
+                        reply_markup=keyboard,
+                    )
+                    await Database.increment_user_downloads(user_id, "audio")
+                    return True
+                except Exception as e:
+                    log.warning("Keshdagi audio yuborilmadi: %s", e)
 
-    # 2. Yuklab olish
+    # 2. Yuklab olish (failover bilan)
     status = await message.answer("⏳ To'liq MP3 qo'shiq yuklanmoqda...")
     try:
         with temporary_directory("navo_aud_") as workdir:
-            async def _download_audio_job():
+            async def _job():
                 async with AUDIO_SEMAPHORE:
-                    return await asyncio.to_thread(download_audio_file, url, workdir)
+                    return await download_track_with_fallback(
+                        track, workdir, fallback_query=f"{artist} {title}".strip()
+                    )
 
-            task = asyncio.create_task(_download_audio_job())
+            task = asyncio.create_task(_job())
             await animate_audio_progress(status, task)
-            info, audio_path = task.result()
+            audio_path, meta = task.result()
 
-            duration = int(info.get("duration") or 0)
+            duration = int(meta.get("duration") or track.get("duration") or 0)
             if duration > MAX_AUDIO_MINUTES * 60:
-                await status.edit_text(f"😕 Audio davomiyligi juda uzun ({MAX_AUDIO_MINUTES} daqiqadan ko'p).")
-                return
+                await status.edit_text(
+                    f"😕 Audio davomiyligi juda uzun ({MAX_AUDIO_MINUTES} daqiqadan ko'p)."
+                )
+                return False
 
             if audio_path.stat().st_size > MAX_BYTES:
                 await status.edit_text("😕 Audio fayl hajmi juda katta (50 MB dan oshiq).")
-                return
+                return False
 
-            final_title = title or info.get("track") or info.get("title") or "Musiqa"
-            final_artist = artist or info.get("artist") or info.get("uploader") or TEAM_NAME
+            final_title = title or meta.get("title") or "Musiqa"
+            final_artist = artist or meta.get("artist") or TEAM_NAME
 
             sent_msg = await message.answer_audio(
                 audio=FSInputFile(audio_path),
@@ -129,47 +150,74 @@ async def send_full_mp3(
                 reply_markup=keyboard,
             )
 
-            # Keshga saqlash
-            if sent_msg.audio:
+            # Keshga saqlash (faqat haqiqiy file_id olinganda)
+            if sent_msg.audio and cache_url:
                 await Database.set_cached_media(
-                    url=url,
+                    url=cache_url,
                     media_type="audio",
                     file_id=sent_msg.audio.file_id,
                     title=final_title,
-                    extra={"title": final_title, "artist": final_artist}
+                    extra={"title": final_title, "artist": final_artist},
                 )
 
             await Database.increment_user_downloads(user_id, "audio")
-            await status.delete()
+            try:
+                await status.delete()
+            except Exception:
+                pass
+            return True
 
-    except yt_dlp.utils.DownloadError as de:
-        log.warning("Audio yuklanmadi: %s", de)
-        await status.edit_text("😕 Musiqani yuklab bo'lmadi. YouTube bu videoga cheklov o'rnatgan bo'lishi mumkin.")
     except Exception as e:
-        log.exception("MP3 yuborishda xato: %s", e)
-        await status.edit_text("⚠️ Musiqani yuklashda xatolik yuz berdi.")
+        log.exception("MP3 yuklash/yuborishda xato: %s", e)
+        try:
+            await status.edit_text(
+                "😕 Bu qo'shiqni yuklab bo'lmadi.\n"
+                "Iltimos, ro'yxatdan boshqa raqamni tanlang yoki qo'shiq nomini qayta yozing."
+            )
+        except Exception:
+            pass
+        return False
+
+
+@router.callback_query(F.data.startswith("dl_trk:"))
+async def on_pick_search_track(call: CallbackQuery):
+    """Qidiruv ro'yxatidan raqam tanlanganda (Hitmotop yoki YouTube, avtomatik failover bilan)."""
+    await call.answer()
+    key = call.data.split(":", 1)[1]
+    data = await Database.get_button_data(key)
+    if not data or not data.get("url"):
+        await call.message.answer("⌛ Bu qidiruv tugmasi eskirgan, qo'shiq nomini qaytadan yozing.")
+        return
+
+    await send_track_mp3(call.message, data, call.from_user.id)
 
 
 @router.callback_query(F.data.startswith("dl_yt:"))
 async def on_pick_youtube_song(call: CallbackQuery):
-    """
-    Qidiruv ro'yxatidan raqam tanlanganda ishlaydi.
-    Callback data: dl_yt:{video_id} — HECH QACHON ESKIRMAYDI!
-    """
+    """Eski xabarlardagi dl_yt:{video_id} tugmalari bilan to'liq moslik."""
     await call.answer()
-    video_id = call.data.split(":")[1]
-    url = f"https://www.youtube.com/watch?v={video_id}"
-    await send_full_mp3(call.message, url, call.from_user.id)
+    video_id = call.data.split(":", 1)[1]
+    track = {
+        "source": "youtube",
+        "id": video_id,
+        "url": f"https://www.youtube.com/watch?v={video_id}",
+        "title": "",
+        "artist": "",
+        "duration": 0,
+    }
+    await send_track_mp3(call.message, track, call.from_user.id)
 
 
 @router.callback_query(F.data.startswith("dl_aud:"))
 async def on_extract_song_from_video(call: CallbackQuery):
     """
-    Video ostidagi «Qo'shiqni yuklab olish» tugmasi bosilganda:
-    Videodan to'liq original qo'shiqni topib yuboradi (@SongFastBot uslubida).
+    Video ostidagi «Qo'shiqni yuklab olish (To'liq MP3)» tugmasi bosilganda:
+    1. Keshda tayyor to'liq MP3 bo'lsa darhol yuboradi.
+    2. Videodagi audioni ajratib, ko'p bosqichli Shazam AI orqali asl qo'shiqni aniqlaydi.
+    3. Hitmotop studiya MP3 va YouTube orqali to'liq original qo'shiqni yuklab yuboradi.
     """
     await call.answer()
-    key = call.data.split(":")[1]
+    key = call.data.split(":", 1)[1]
     data = await Database.get_button_data(key)
 
     if not data or "url" not in data:
@@ -177,85 +225,133 @@ async def on_extract_song_from_video(call: CallbackQuery):
         return
 
     url = data["url"]
+    keyboard = make_promo_keyboard()
 
-    # Keshda bu videoning to'liq qo'shig'i bormi?
-    cached_track = await Database.get_cached_media(url, "shazam_track")
-    if cached_track:
-        file_id, extra = cached_track
-        if extra and "yt_id" in extra:
-            yt_url = f"https://www.youtube.com/watch?v={extra['yt_id']}"
-            await send_full_mp3(call.message, yt_url, call.from_user.id, extra.get("title"), extra.get("artist"))
-            return
+    # 1. Keshda bu video uchun tayyor to'liq qo'shiq file_id bormi?
+    cached_full = await Database.get_cached_media(url, "full_song_mp3")
+    if cached_full:
+        file_id, extra = cached_full
+        if file_id:
+            try:
+                await call.message.answer_audio(
+                    audio=file_id,
+                    title=(extra.get("title") if extra else None),
+                    performer=(extra.get("artist") if extra else None),
+                    caption=AUDIO_CAPTION,
+                    reply_markup=keyboard,
+                )
+                await Database.increment_user_downloads(call.from_user.id, "audio")
+                return
+            except Exception as e:
+                log.warning("Keshdagi full_song_mp3 yuborilmadi: %s", e)
 
-    status = await call.message.answer("🎧 Musiqa nomi aniqlanmoqda (Shazam)...")
+    status = await call.message.answer("🎧 Videodagi qo'shiq aniqlanmoqda (Shazam AI)...")
     try:
         with temporary_directory("navo_shz_") as workdir:
-            # Videoning to'liq toza audiosini ajratib olish
-            info, audio_clip = await asyncio.to_thread(download_audio_file, url, workdir)
+            # 2. Videoning audiosini ajratib olish
+            async with AUDIO_SEMAPHORE:
+                info, audio_clip = await asyncio.to_thread(download_audio_file, url, workdir)
 
-            # Musiqani aniqlash (1-metama'lumot, 2-Shazam AI, 3-sarlavha)
+            # 3. Musiqani aniqlash (metama'lumot -> ko'p bosqichli Shazam -> sarlavha)
             recognized = await recognize_track(audio_clip, media_info=info)
 
             if recognized:
                 title, artist = recognized
-                query_artist = artist if not is_generic_audio(artist) else ""
-                search_query = f"{query_artist} {title}".strip()
+                clean_artist = artist if not is_generic_audio(artist) else ""
+                safe_title = html.escape(title)
+                safe_artist = html.escape(clean_artist)
+                label = f"{safe_artist} — {safe_title}" if safe_artist else safe_title
 
                 await status.edit_text(
-                    f"✨ <b>Topildi:</b> {title}" + (f" ({artist})" if artist else "") +
-                    "\n🚀 <b>To'liq MP3 qo'shiq yuklanmoqda...</b>",
-                    parse_mode="HTML"
+                    f"✨ <b>Topildi:</b> {label}\n"
+                    "🚀 <b>To'liq original MP3 yuklanmoqda...</b>",
+                    parse_mode="HTML",
                 )
 
-                # YouTube orqali to'liq rasmiy audio trekni qidirish
-                search_queries = [
-                    f"{search_query} audio",
-                    f"{search_query} official",
-                    search_query,
-                ]
+                # 4. Hitmotop + YouTube dan to'liq original MP3 nomzodlarini qidirish
+                candidates = await find_full_song_candidates(title, clean_artist)
+                log.info("Topilgan to'liq qo'shiq nomzodlari (%s): %d ta", label, len(candidates))
 
-                best_match = None
-                for sq in search_queries:
-                    search_res = await asyncio.to_thread(search_youtube_videos, sq, 5)
-                    if search_res:
-                        # 1 dan 8 daqiqagacha bo'lgan normal qo'shiq davomiyligini qidirish
-                        for entry in search_res:
-                            dur = entry.get("duration") or 0
-                            entry_title = entry.get("title", "").lower()
-                            # 10 soatlik loop yoki podkastlarni chetlab o'tish
-                            if 60 <= dur <= 480 and "1 hour" not in entry_title and "10 hour" not in entry_title:
-                                best_match = entry
-                                break
-                        if not best_match and search_res:
-                            best_match = search_res[0]
-                        if best_match:
-                            break
+                for cand in candidates:
+                    cand_dir = workdir / f"cand_{candidates.index(cand)}"
+                    cand_dir.mkdir(exist_ok=True)
+                    try:
+                        async with AUDIO_SEMAPHORE:
+                            if cand.get("source") == "hitmotop":
+                                full_path = await download_hitmotop_mp3(cand["url"], cand_dir)
+                                full_dur = int(cand.get("duration") or 0) or None
+                            else:
+                                yt_info, full_path = await asyncio.to_thread(
+                                    download_audio_file, cand["url"], cand_dir
+                                )
+                                full_dur = int(yt_info.get("duration") or cand.get("duration") or 0) or None
 
-                if best_match:
-                    yt_url = f"https://www.youtube.com/watch?v={best_match['id']}"
+                        if full_path.stat().st_size > MAX_BYTES:
+                            continue
 
-                    # Keshga saqlash
-                    await Database.set_cached_media(
-                        url=url,
-                        media_type="shazam_track",
-                        file_id="",
-                        title=title,
-                        extra={"yt_id": best_match["id"], "title": title, "artist": artist}
-                    )
+                        sent_msg = await call.message.answer_audio(
+                            audio=FSInputFile(full_path),
+                            title=title,
+                            performer=clean_artist or cand.get("artist") or TEAM_NAME,
+                            duration=full_dur,
+                            caption=AUDIO_CAPTION,
+                            reply_markup=keyboard,
+                        )
+
+                        # Haqiqiy muvaffaqiyatli yuborilgandan keyingina keshga saqlash
+                        if sent_msg.audio:
+                            await Database.set_cached_media(
+                                url=url,
+                                media_type="full_song_mp3",
+                                file_id=sent_msg.audio.file_id,
+                                title=title,
+                                extra={"title": title, "artist": clean_artist},
+                            )
+
+                        await Database.increment_user_downloads(call.from_user.id, "audio")
+                        try:
+                            await status.delete()
+                        except Exception:
+                            pass
+                        return
+
+                    except Exception as cand_err:
+                        log.warning(
+                            "Nomzod yuklanmadi (%s / %s): %s",
+                            cand.get("source"),
+                            cand.get("title"),
+                            cand_err,
+                        )
+                        continue
+
+                # Agar Shazam nomi topgan bo'lsa-yu, barcha manbalardan yuklab bo'lmasa
+                duration = int(info.get("duration") or 0) or None
+                try:
                     await status.delete()
-                    # To'liq MP3 qo'shiqni yuborish
-                    await send_full_mp3(
-                        call.message,
-                        yt_url,
-                        call.from_user.id,
-                        title=title,
-                        artist=artist or best_match.get("artist"),
-                    )
-                    return
+                except Exception:
+                    pass
+                await call.message.answer_audio(
+                    audio=FSInputFile(audio_clip),
+                    title=title,
+                    performer=clean_artist or TEAM_NAME,
+                    duration=duration,
+                    caption=(
+                        f"🎵 <b>Aniqlangan qo'shiq:</b> {label}\n"
+                        f"{AUDIO_CAPTION}\n\n"
+                        "ℹ️ <i>To'liq versiyasini yuklashda vaqtincha cheklov bo'ldi, "
+                        "hozircha videoning asl audiosi yuborildi. Qo'shiq nomini yozib qidirib ko'ring.</i>"
+                    ),
+                    parse_mode="HTML",
+                    reply_markup=keyboard,
+                )
+                return
 
-            # Agar Shazam aniqlay olmasa (faqat nutq yoki maxsus effekt bo'lsa), videoning o'z audiosini yuborish
+            # 5. Agar videoda alohida qo'shiq bo'lmasa (nutq/hazil/effekt)
             duration = int(info.get("duration") or 0) or None
-            await status.delete()
+            try:
+                await status.delete()
+            except Exception:
+                pass
             await call.message.answer_audio(
                 audio=FSInputFile(audio_clip),
                 title=info.get("title") or "Original Sound",
@@ -266,12 +362,16 @@ async def on_extract_song_from_video(call: CallbackQuery):
                     "ℹ️ <i>Videoda alohida qo'shiq aniqlanmadi (asl ovozi yuborildi).\n"
                     "Boshqa qo'shiq kerak bo'lsa uning nomini yozib yuboring.</i>"
                 ),
-                reply_markup=make_promo_keyboard()
+                parse_mode="HTML",
+                reply_markup=keyboard,
             )
 
     except Exception as e:
         log.exception("Audioni ajratishda xatolik: %s", e)
-        await status.edit_text("⚠️ Qo'shiqni ajratib olishda xatolik yuz berdi.")
+        try:
+            await status.edit_text("⚠️ Qo'shiqni ajratib olishda xatolik yuz berdi.")
+        except Exception:
+            pass
 
 
 @router.message(F.voice | F.audio | F.video | F.video_note)
@@ -288,7 +388,7 @@ async def on_user_media_message(message: Message, bot: Bot):
         await message.answer("😕 Fayl hajmi juda katta (30 MB dan kichik audio yoki video yuboring).")
         return
 
-    status = await message.answer("🎧 Musiqa aniqlanmoqda (Shazam)...")
+    status = await message.answer("🎧 Musiqa aniqlanmoqda (Shazam AI)...")
     try:
         with temporary_directory("navo_identify_") as workdir:
             ext = ".mp4" if (message.video or message.video_note) else ".ogg"
@@ -307,15 +407,25 @@ async def on_user_media_message(message: Message, bot: Bot):
                 return
 
             title, artist = recognized
-            query = f"{artist} - {title}".strip(" -")
-            await status.edit_text(f"✨ <b>Topildi:</b> {title} ({artist})\n🔎 Qidirilmoqda...", parse_mode="HTML")
+            safe_title = html.escape(title)
+            safe_artist = html.escape(artist)
+            query = f"{artist} {title}".strip()
+            label = f"{safe_artist} — {safe_title}" if safe_artist else safe_title
 
-            results = await asyncio.to_thread(search_youtube_videos, query, 5)
+            await status.edit_text(
+                f"✨ <b>Topildi:</b> {label}\n🔎 To'liq MP3 variantlari qidirilmoqda...",
+                parse_mode="HTML",
+            )
+
+            results = await search_music_tracks(query, limit=5)
             if not results:
-                await status.edit_text(f"🎵 <b>{title} — {artist}</b>\n😕 To'liq audio topilmadi.", parse_mode="HTML")
+                await status.edit_text(
+                    f"🎵 <b>{label}</b>\n😕 To'liq audio topilmadi.",
+                    parse_mode="HTML",
+                )
                 return
 
-            text, keyboard = build_search_response(f"{artist} — {title}", results)
+            text, keyboard = await build_search_response(f"{artist} — {title}".strip(" —"), results)
             await status.edit_text(text, parse_mode="HTML", reply_markup=keyboard)
 
     except Exception as e:

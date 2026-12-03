@@ -74,6 +74,8 @@ async def animate_progress(status_msg: Message, task: asyncio.Task):
 @router.message(F.text)
 async def on_text_message(message: Message):
     text = message.text.strip()
+    if text.startswith("/"):
+        return
     match = URL_REGEX.search(text)
     if match:
         url = match.group(0)

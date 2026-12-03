@@ -1,11 +1,9 @@
 """
 Tezkor va yuqori sifatli media yuklash dvigateli (yt-dlp).
-Instagram, TikTok va YouTube dan 1080p Full HD sifatda yuklaydi,
-qotmasdan va sifatni 360p ga tushirib yubormaydi.
+Instagram, TikTok va YouTube dan 1080p Full HD sifatda video va 192kbps MP3 audio yuklaydi.
 """
 import logging
 import os
-import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -19,10 +17,15 @@ from services.downloader.media_probe import (
 log = logging.getLogger("downloader")
 
 
-def get_base_ydl_opts(outtmpl: str) -> Dict[str, Any]:
+def get_base_ydl_opts(
+    outtmpl: str,
+    youtube_clients: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     """
     Umumiy barqarorlik va yuqori tezlik parametrlari.
-    Eslatma: DASH va HLS oqimlari o'chirilmaydi, chunki 1080p va 720p HD faqat DASH da keladi!
+    Eslatma: YouTube uchun `player_client` ni majburiy android/ios qilib qo'ymaymiz,
+    chunki yt-dlp 2026+ da standart klientlar (web/visionos + node/deno JS runtime)
+    403 xatosiz barcha 1080p va audio oqimlarini beradi.
     """
     opts: Dict[str, Any] = {
         "outtmpl": outtmpl,
@@ -33,19 +36,17 @@ def get_base_ydl_opts(outtmpl: str) -> Dict[str, Any]:
         "socket_timeout": 25,
         "retries": 3,
         "no_check_certificates": True,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "ios", "web"],
-            }
-        },
+        "js_runtimes": {"deno": {}, "node": {}},
         "http_headers": {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36"
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
             ),
             "Accept-Language": "en-US,en;q=0.9,uz;q=0.8,ru;q=0.7",
         },
     }
+    if youtube_clients:
+        opts["extractor_args"] = {"youtube": {"player_client": youtube_clients}}
     if YTDLP_PROXY:
         opts["proxy"] = YTDLP_PROXY
     if COOKIES_FILE and os.path.isfile(COOKIES_FILE):
@@ -53,37 +54,58 @@ def get_base_ydl_opts(outtmpl: str) -> Dict[str, Any]:
     return opts
 
 
+def _is_youtube_url(url: str) -> bool:
+    low = url.lower()
+    return "youtube.com" in low or "youtu.be" in low
+
+
 def download_video_file(
     url: str, outdir: Path
 ) -> Tuple[Dict[str, Any], Path, Optional[int], Optional[int], Optional[int]]:
     """
     Videoni eng yuqori sifatda (1080p gacha Full HD, 60fps) yuklab oladi.
-    Format_sort orqali 360p ga tushib qolishining oldi olingan.
     Agar fayl 50 MB dan oshsa, avtomatik ravishda eng maqbul sifatda siqiladi.
     """
     outtmpl = str(outdir / "%(id)s.%(ext)s")
-    opts = get_base_ydl_opts(outtmpl)
 
-    # 1080p Full HD gacha eng yaxshi video + audio oqimlari
-    opts["format"] = (
-        "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/"
-        "bv*[height<=1080]+ba/"
-        "b[height<=1080][ext=mp4]/"
-        "b[height<=1080]/"
-        "bv*+ba/"
-        "best"
-    )
-    opts["format_sort"] = [
-        "res:1080",
-        "fps",
-        "codec:h264:m4a",
-        "size",
-        "br",
-    ]
-    opts["merge_output_format"] = "mp4"
+    # YouTube bo'lsa avval standart klient, xato bersa zaxira klientlar bilan urinish
+    client_attempts: List[Optional[List[str]]] = [None]
+    if _is_youtube_url(url):
+        client_attempts = [None, ["web", "mweb"], ["tv_embedded", "web_safari"]]
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    last_err: Optional[Exception] = None
+    info: Optional[Dict[str, Any]] = None
+
+    for clients in client_attempts:
+        opts = get_base_ydl_opts(outtmpl, youtube_clients=clients)
+        opts["format"] = (
+            "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/"
+            "bv*[height<=1080]+ba/"
+            "b[height<=1080][ext=mp4]/"
+            "b[height<=1080]/"
+            "bv*+ba/"
+            "best"
+        )
+        opts["format_sort"] = [
+            "res:1080",
+            "fps",
+            "codec:h264:m4a",
+            "size",
+            "br",
+        ]
+        opts["merge_output_format"] = "mp4"
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+            break
+        except Exception as e:
+            last_err = e
+            log.warning("Video yuklash urinishi (clients=%s) xato: %s", clients, e)
+
+    if info is None:
+        if last_err:
+            raise last_err
+        raise RuntimeError("Video yuklab olinmadi.")
 
     files = [p for p in outdir.iterdir() if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}]
     if not files:
@@ -108,21 +130,38 @@ def download_video_file(
 
 def download_audio_file(url: str, outdir: Path) -> Tuple[Dict[str, Any], Path]:
     """
-    Audioni to'liq va toza MP3 formatda tez yuklaydi.
-    192 kbps yuqori audio sifatini ta'minlaydi.
+    Audioni to'liq va toza MP3 formatda tez yuklaydi (192 kbps).
+    YouTube 403/SABR xatolariga qarshi avtomatik zaxira klientlar bilan ishlaydi.
     """
     outtmpl = str(outdir / "%(id)s.%(ext)s")
-    opts = get_base_ydl_opts(outtmpl)
 
-    opts["format"] = "bestaudio/best"
-    opts["postprocessors"] = [{
-        "key": "FFmpegExtractAudio",
-        "preferredcodec": "mp3",
-        "preferredquality": "192",
-    }]
+    client_attempts: List[Optional[List[str]]] = [None]
+    if _is_youtube_url(url):
+        client_attempts = [None, ["web", "mweb"], ["tv_embedded", "web_safari"]]
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    last_err: Optional[Exception] = None
+    info: Optional[Dict[str, Any]] = None
+
+    for clients in client_attempts:
+        opts = get_base_ydl_opts(outtmpl, youtube_clients=clients)
+        opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
+        opts["postprocessors"] = [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": "192",
+        }]
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+            break
+        except Exception as e:
+            last_err = e
+            log.warning("Audio yuklash urinishi (clients=%s) xato: %s", clients, e)
+
+    if info is None:
+        if last_err:
+            raise last_err
+        raise RuntimeError("Audio fayl yuklab olinmadi.")
 
     mp3_files = [p for p in outdir.iterdir() if p.suffix.lower() == ".mp3"]
     if mp3_files:
@@ -139,7 +178,7 @@ def download_audio_file(url: str, outdir: Path) -> Tuple[Dict[str, Any], Path]:
 def search_youtube_videos(query: str, count: int = 5) -> List[Dict[str, Any]]:
     """
     YouTube bo'yicha musiqa qidirish.
-    Natijalar ro'yxatini qaytaradi (id, title, artist, duration).
+    Natijalar ro'yxatini qaytaradi (source, id, title, artist, duration, url).
     """
     opts = get_base_ydl_opts("%(id)s.%(ext)s")
     opts["extract_flat"] = True
@@ -148,14 +187,17 @@ def search_youtube_videos(query: str, count: int = 5) -> List[Dict[str, Any]]:
     with yt_dlp.YoutubeDL(opts) as ydl:
         data = ydl.extract_info(f"ytsearch{count}:{query}", download=False)
 
-    results = []
-    for entry in data.get("entries", []):
+    results: List[Dict[str, Any]] = []
+    for entry in (data or {}).get("entries", []):
         if not entry or not entry.get("id"):
             continue
+        vid_id = entry["id"]
         results.append({
-            "id": entry["id"],
-            "title": entry.get("title") or "Nomsiz",
-            "artist": entry.get("uploader") or entry.get("channel") or "",
+            "source": "youtube",
+            "id": vid_id,
+            "title": (entry.get("title") or "Nomsiz").strip(),
+            "artist": (entry.get("uploader") or entry.get("channel") or "").strip(),
             "duration": int(entry.get("duration") or 0),
+            "url": f"https://www.youtube.com/watch?v={vid_id}",
         })
     return results
