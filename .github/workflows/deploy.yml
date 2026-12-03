@@ -8,7 +8,7 @@
 #
 # Kerakli GitHub sozlamalari (Settings -> Secrets and variables -> Actions):
 #   Secrets:   SERVER_HOST, SERVER_USER, SERVER_SSH_KEY
-#   Variables: SERVER_PORT (ixtiyoriy, default 22), NAVO_APP_DIR (ixtiyoriy, default ~/Navo-Fast-Bot)
+#   Variables: SERVER_PORT (ixtiyoriy, default 22), NAVO_APP_DIR (ixtiyoriy, default ~/projects/Navo-Fast-Bot)
 #
 # Repozitoriy ommaviy (public): Actions loglari hammaga ko'rinadi.
 # Shu sababli skript bot loglarini, .env qiymatlarini va server yo'llarini chiqarmaydi.
@@ -118,7 +118,7 @@ jobs:
             "APP_DIR='$APP_DIR' TARGET_SHA='$TARGET_SHA' MODE='$MODE' bash -s" <<'REMOTE'
           set -Eeuo pipefail
 
-          APP_DIR="${APP_DIR:-$HOME/Navo-Fast-Bot}"
+          APP_DIR="${APP_DIR:-$HOME/projects/Navo-Fast-Bot}"
           APP_DIR="${APP_DIR/#\~/$HOME}"
           CONTAINER="navo_fast_bot"
           SERVICE="navo_bot"

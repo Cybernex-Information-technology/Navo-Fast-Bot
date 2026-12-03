@@ -8,10 +8,9 @@ services:
     volumes:
       - ./data:/app/data
       - ./temp:/app/temp
+      - ./cookies.txt:/app/cookies.txt
     networks:
       - shared-db
-    # Agar proksi yoki alohida cookie fayl ishlatilsa
-    # - ./cookies.txt:/app/cookies.txt:ro
     logging:
       driver: "json-file"
       options:

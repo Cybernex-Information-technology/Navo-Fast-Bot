@@ -20,6 +20,9 @@ COPY services/ ./services/
 COPY scripts/ ./scripts/
 COPY bot.py .
 
+# Deno: yt-dlp YouTube JS runtime (asosiy). Node.js zaxira sifatida qoladi.
+COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+
 # Ma'lumotlar va vaqtinchalik papkalar
 RUN mkdir -p /app/data /app/temp
 
