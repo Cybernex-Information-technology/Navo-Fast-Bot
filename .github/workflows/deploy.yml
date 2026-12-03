@@ -1,0 +1,222 @@
+# Navo Fast Bot — avtomatik test va VPS'ga deploy
+#
+# main branch'ga push qilinganda:
+#   1) testlar ishlaydi (27 ta unit test + sintaksis tekshiruvi);
+#   2) testlar o'tsa, VPS'da zaxira olinadi (.env, cookies.txt, data/bot.db, PostgreSQL dump);
+#   3) kod aynan shu commit'ga fast-forward qilinadi, konteyner qayta yig'iladi;
+#   4) bot 30 soniyada barqaror ishlamasa — avtomatik oldingi commit'ga qaytariladi.
+#
+# Kerakli GitHub sozlamalari (Settings -> Secrets and variables -> Actions):
+#   Secrets:   SERVER_HOST, SERVER_USER, SERVER_SSH_KEY
+#   Variables: SERVER_PORT (ixtiyoriy, default 22), NAVO_APP_DIR (ixtiyoriy, default ~/projects/Navo-Fast-Bot)
+#
+# Repozitoriy ommaviy (public): Actions loglari hammaga ko'rinadi.
+# Shu sababli skript bot loglarini, .env qiymatlarini va server yo'llarini chiqarmaydi.
+
+name: Navo Fast Bot CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+    inputs:
+      rollback_to:
+        description: "Ixtiyoriy: shu commit'ga qaytarish (masalan 681f964). Bo'sh qoldirilsa main'ning oxirgi holati deploy qilinadi."
+        required: false
+        default: ""
+
+concurrency:
+  group: navo-fast-bot-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Testlar
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Kutubxonalarni o'rnatish
+        run: pip install -r requirements.txt
+
+      - name: Sintaksis tekshiruvi
+        run: python -m compileall -q bot.py core services scripts
+
+      - name: Unit testlar
+        run: python -m unittest discover -s tests -v
+
+  deploy:
+    name: VPS'ga deploy
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Sozlamalarni tekshirish
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          SERVER_PORT: ${{ vars.SERVER_PORT || '22' }}
+          ROLLBACK_TO: ${{ github.event.inputs.rollback_to }}
+        run: |
+          missing=""
+          [ -n "$SERVER_HOST" ] || missing="$missing SERVER_HOST"
+          [ -n "$SERVER_USER" ] || missing="$missing SERVER_USER"
+          [ -n "$SERVER_SSH_KEY" ] || missing="$missing SERVER_SSH_KEY"
+          if [ -n "$missing" ]; then
+            echo "::error::GitHub Secrets yetishmayapti:$missing (Settings -> Secrets and variables -> Actions)."
+            exit 1
+          fi
+          if ! [[ "$SERVER_PORT" =~ ^[0-9]+$ ]]; then
+            echo "::error::SERVER_PORT noto'g'ri formatda."
+            exit 1
+          fi
+          if [ -n "$ROLLBACK_TO" ] && ! [[ "$ROLLBACK_TO" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+            echo "::error::rollback_to faqat commit hash bo'lishi kerak (7-40 belgi)."
+            exit 1
+          fi
+
+      - name: SSH kalitini tayyorlash
+        env:
+          SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          HOST: ${{ secrets.SERVER_HOST }}
+          PORT: ${{ vars.SERVER_PORT || '22' }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${SSH_KEY//$'\r'/}" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -p "$PORT" -H "$HOST" > ~/.ssh/known_hosts 2>/dev/null
+          if [ ! -s ~/.ssh/known_hosts ]; then
+            echo "::error::Server host kalitini olib bo'lmadi (host yoki port noto'g'ri bo'lishi mumkin)."
+            exit 1
+          fi
+
+      - name: Zaxira, yangilash va sog'liq tekshiruvi
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          USER_: ${{ secrets.SERVER_USER }}
+          PORT: ${{ vars.SERVER_PORT || '22' }}
+          APP_DIR: ${{ vars.NAVO_APP_DIR }}
+          TARGET_SHA: ${{ github.event.inputs.rollback_to || github.sha }}
+          MODE: ${{ github.event.inputs.rollback_to != '' && 'rollback' || 'deploy' }}
+        run: |
+          ssh -i ~/.ssh/id_deploy -p "$PORT" \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 \
+            "$USER_@$HOST" \
+            "APP_DIR='$APP_DIR' TARGET_SHA='$TARGET_SHA' MODE='$MODE' bash -s" <<'REMOTE'
+          set -Eeuo pipefail
+
+          APP_DIR="${APP_DIR:-$HOME/projects/Navo-Fast-Bot}"
+          APP_DIR="${APP_DIR/#\~/$HOME}"
+          CONTAINER="navo_fast_bot"
+          SERVICE="navo_bot"
+          BACKUP_ROOT="$HOME/navo_backups"
+          KEEP_BACKUPS=14
+
+          fail() { echo "::error::$*"; exit 1; }
+
+          cd "$APP_DIR" 2>/dev/null || fail "Loyiha papkasi topilmadi (NAVO_APP_DIR variable'ini tekshiring)."
+          [ -d .git ] || fail "Loyiha papkasi git repozitoriy emas."
+          [ -s .env ] || fail ".env fayli topilmadi yoki bo'sh."
+          docker compose version >/dev/null 2>&1 || fail "docker compose topilmadi."
+
+          if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+            fail "Serverdagi kuzatiladigan fayllarda saqlanmagan o'zgarishlar bor. Deploy to'xtatildi."
+          fi
+
+          PREV="$(git rev-parse HEAD)"
+          echo "Oldingi commit: ${PREV:0:7}"
+
+          # ---------- 1. Zaxira ----------
+          BACKUP_DIR="$BACKUP_ROOT/$(date +%Y%m%d_%H%M%S)_${PREV:0:7}"
+          mkdir -p "$BACKUP_DIR"
+          chmod 700 "$BACKUP_ROOT" "$BACKUP_DIR"
+          echo "$PREV" > "$BACKUP_DIR/prev_commit.txt"
+          cp -a .env "$BACKUP_DIR/.env"
+          [ -f cookies.txt ] && cp -a cookies.txt "$BACKUP_DIR/cookies.txt"
+          [ -f data/bot.db ] && cp -a data/bot.db "$BACKUP_DIR/bot.db"
+
+          DATABASE_URL="$(grep -E '^[[:space:]]*DATABASE_URL=' .env | tail -n 1 | cut -d= -f2- \
+            | sed -e 's/\r$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e "s/^[\"']//" -e "s/[\"']$//" || true)"
+          [ -n "$DATABASE_URL" ] || fail ".env ichida DATABASE_URL topilmadi."
+          export DATABASE_URL
+
+          # Postgres konteyner nomini bilish shart emas: pg_dump vaqtinchalik konteynerda,
+          # bot bilan bir xil shared-db tarmog'ida ishlaydi. URL buyruq satriga chiqmaydi.
+          if ! docker run --rm --network shared-db --add-host=host.docker.internal:host-gateway \
+                -e DATABASE_URL postgres:17-alpine \
+                sh -c 'pg_dump "$DATABASE_URL" --clean --if-exists --no-owner --no-privileges' \
+                > "$BACKUP_DIR/postgres.sql" 2> "$BACKUP_DIR/pg_dump.err"; then
+            fail "PostgreSQL zaxirasini olib bo'lmadi. Deploy to'xtatildi (bot eski versiyada ishlashda davom etadi)."
+          fi
+          unset DATABASE_URL
+          [ -s "$BACKUP_DIR/postgres.sql" ] || fail "PostgreSQL zaxira fayli bo'sh. Deploy to'xtatildi."
+          grep -q "PostgreSQL database dump complete" "$BACKUP_DIR/postgres.sql" \
+            || fail "PostgreSQL zaxirasi to'liq emas. Deploy to'xtatildi."
+          chmod 600 "$BACKUP_DIR"/* 2>/dev/null || true
+          echo "Zaxira tayyor ($(du -sh "$BACKUP_DIR" | cut -f1))."
+
+          # Eski zaxiralarni tozalash (oxirgi $KEEP_BACKUPS tasi qoladi)
+          ls -1dt "$BACKUP_ROOT"/*/ 2>/dev/null | tail -n +$((KEEP_BACKUPS + 1)) | xargs -r rm -rf
+
+          # ---------- 2. Kodni yangilash ----------
+          git fetch --quiet origin
+          git cat-file -e "$TARGET_SHA^{commit}" 2>/dev/null || fail "Commit $TARGET_SHA serverda topilmadi."
+
+          if [ "$MODE" = "rollback" ]; then
+            git checkout --quiet --detach "$TARGET_SHA"
+          else
+            git checkout --quiet main 2>/dev/null || fail "main branch'ga o'tib bo'lmadi."
+            git merge --quiet --ff-only "$TARGET_SHA" || fail "Fast-forward imkonsiz (server tarixi GitHub'dan farq qiladi)."
+          fi
+          echo "Yangi commit: $(git rev-parse --short HEAD)"
+
+          # ---------- 3. Qayta yig'ish va ishga tushirish ----------
+          start_and_check() {
+            # if ichida chaqirilgani uchun set -e ishlamaydi: har bir xatoni aniq qaytaramiz
+            if ! docker compose build --quiet "$SERVICE" >/dev/null 2>&1; then
+              echo "Docker image yig'ishda xato."
+              return 1
+            fi
+            if ! docker compose up -d "$SERVICE" >/dev/null 2>&1; then
+              echo "Konteynerni ishga tushirishda xato."
+              return 1
+            fi
+            sleep 30
+            local state restarts
+            state="$(docker inspect -f '{{.State.Status}}' "$CONTAINER" 2>/dev/null || echo missing)"
+            restarts="$(docker inspect -f '{{.RestartCount}}' "$CONTAINER" 2>/dev/null || echo 99)"
+            echo "Konteyner holati: $state, qayta ishga tushishlar: $restarts"
+            [ "$state" = "running" ] && [ "$restarts" = "0" ]
+          }
+
+          if start_and_check; then
+            docker image prune -f >/dev/null 2>&1 || true
+            echo "=== DEPLOY MUVAFFAQIYATLI: $(git rev-parse --short HEAD) ==="
+            exit 0
+          fi
+
+          # ---------- 4. Avtomatik rollback ----------
+          echo "::warning::Bot barqaror ishga tushmadi. ${PREV:0:7} ga qaytarilmoqda..."
+          git checkout --quiet --detach "$PREV"
+          if start_and_check; then
+            fail "Yangi versiya ishlamadi, bot ${PREV:0:7} ga qaytarildi va ishlayapti. Sababini serverda 'docker compose logs $SERVICE' bilan ko'ring."
+          fi
+          fail "Rollback ham barqaror ishlamadi. Darhol serverda tekshiring: docker compose logs $SERVICE"
+          REMOTE
+
+      - name: SSH kalitini o'chirish
+        if: always()
+        run: rm -f ~/.ssh/id_deploy ~/.ssh/known_hosts
