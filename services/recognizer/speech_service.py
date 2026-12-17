@@ -10,6 +10,7 @@ bo'yicha qo'shiq qidiradi (SongFast kabi).
 import asyncio
 import logging
 import re
+import subprocess
 import threading
 from pathlib import Path
 from typing import Any, Optional
@@ -84,12 +85,42 @@ def _load_model() -> Any:
     return _model
 
 
+SAMPLE_RATE = 16000
+MAX_VOICE_SECONDS = 60
+
+
+def decode_audio_ffmpeg(audio_path: Path, max_seconds: int = MAX_VOICE_SECONDS):
+    """
+    Audioni ffmpeg orqali 16 kHz mono float32 massivga o'qish.
+    faster-whisper'ning o'z PyAV dekoderi yangi PyAV versiyalarida ishlamaydi
+    ("open() got an unexpected keyword argument 'metadata_errors'"), shuning uchun
+    serverdagi ffmpeg ishlatiladi — kutubxona versiyalariga bog'liq emas.
+    """
+    import numpy as np
+
+    cmd = [
+        "ffmpeg", "-nostdin", "-loglevel", "error",
+        "-i", str(audio_path),
+        "-t", str(max_seconds),
+        "-f", "s16le", "-acodec", "pcm_s16le",
+        "-ac", "1", "-ar", str(SAMPLE_RATE),
+        "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True, timeout=30)
+    if res.returncode != 0 or not res.stdout:
+        raise RuntimeError(f"ffmpeg audioni o'qiy olmadi: {res.stderr.decode(errors='ignore')[-200:]}")
+    return np.frombuffer(res.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+
+
 def _transcribe_sync(audio_path: Path) -> Optional[str]:
     model = _load_model()
     if model is None:
         return None
+    audio = decode_audio_ffmpeg(audio_path)
+    if audio.size < SAMPLE_RATE // 4:  # 0.25 soniyadan qisqa
+        return None
     segments, info = model.transcribe(
-        str(audio_path),
+        audio,
         beam_size=5,
         vad_filter=True,
         condition_on_previous_text=False,

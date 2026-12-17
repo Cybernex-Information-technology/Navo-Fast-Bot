@@ -190,6 +190,46 @@ class TestTranscriptCleaning(unittest.TestCase):
         self.assertIsNone(clean_transcript("Продолжение следует..."))
         self.assertEqual(len(clean_transcript("a" * 200)), 80)
 
+    def test_ffmpeg_decode_and_numpy_passed_to_whisper(self):
+        """PyAV'ga bog'liq emas: audio ffmpeg bilan o'qilib, Whisper'ga numpy massiv sifatida beriladi."""
+        import shutil
+        import subprocess
+        import numpy as np
+        from services.recognizer import speech_service
+
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg o'rnatilmagan (CI muhiti)")
+
+        with tempfile.TemporaryDirectory() as d:
+            sample = Path(d) / "voice.ogg"
+            subprocess.run(
+                ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi",
+                 "-i", "sine=frequency=440:duration=2", "-c:a", "libopus", str(sample)],
+                check=True, capture_output=True,
+            )
+            audio = speech_service.decode_audio_ffmpeg(sample)
+            self.assertEqual(audio.dtype, np.float32)
+            self.assertAlmostEqual(len(audio) / speech_service.SAMPLE_RATE, 2.0, delta=0.1)
+
+            seen = {}
+
+            class Seg:
+                text = " Miyagi."
+                no_speech_prob = 0.1
+
+            class Info:
+                language = "uz"
+                language_probability = 0.9
+
+            class FakeModel:
+                def transcribe(self, audio_arg, **kw):
+                    seen["type"] = type(audio_arg)
+                    return iter([Seg()]), Info()
+
+            with mock.patch.object(speech_service, "_load_model", lambda: FakeModel()):
+                self.assertEqual(speech_service._transcribe_sync(sample), "Miyagi")
+            self.assertIs(seen["type"], np.ndarray)
+
     def test_transcribe_returns_none_when_disabled(self):
         from services.recognizer import speech_service
         with mock.patch.object(speech_service, "WHISPER_ENABLED", False):

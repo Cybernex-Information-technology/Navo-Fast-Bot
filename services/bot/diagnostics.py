@@ -224,13 +224,35 @@ async def check_soundcloud() -> List[str]:
     return lines
 
 
-def check_whisper() -> List[str]:
+def _whisper_selftest_sync() -> str:
+    """Sintetik 1 soniyalik audio bilan butun zanjirni (ffmpeg → Whisper) sinash."""
+    import tempfile
+    from services.recognizer import speech_service
+
+    with tempfile.TemporaryDirectory() as d:
+        sample = Path(d) / "selftest.ogg"
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi",
+             "-i", "sine=frequency=440:duration=1", "-c:a", "libopus", str(sample)],
+            check=True, capture_output=True, timeout=20,
+        )
+        speech_service._transcribe_sync(sample)
+    return "✅ ovozni o'qish va tahlil qilish zanjiri ishlayapti"
+
+
+async def check_whisper() -> List[str]:
     from services.recognizer import speech_service
 
     state = "yuklangan ✅" if speech_service._model is not None else (
         "❌ yuklab bo'lmadi" if speech_service._model_failed else "hali yuklanmagan (fonda yuklanmoqda)"
     )
-    return [f"Yoqilgan: {'ha' if WHISPER_ENABLED else 'yo‘q'}, model: {WHISPER_MODEL}, holat: {state}"]
+    lines = [f"Yoqilgan: {'ha' if WHISPER_ENABLED else 'yo‘q'}, model: {WHISPER_MODEL}, holat: {state}"]
+    if speech_service._model is not None:
+        try:
+            lines.append(await asyncio.wait_for(asyncio.to_thread(_whisper_selftest_sync), timeout=60))
+        except Exception as e:
+            lines.append(f"Sinov ❌ {type(e).__name__}: {_short(e, 200)}")
+    return lines
 
 
 async def check_instagram(url: str) -> List[str]:
@@ -260,7 +282,7 @@ async def run_diagnostics(instagram_url: Optional[str] = None) -> str:
     sections.append(("🎵 Hitmotop", hitmotop))
     sections.append(("▶️ YouTube", youtube))
     sections.append(("☁️ SoundCloud", soundcloud))
-    sections.append(("🎙 Whisper", check_whisper()))
+    sections.append(("🎙 Whisper", await check_whisper()))
     if instagram_url:
         sections.append(("📸 Instagram", await check_instagram(instagram_url)))
 
