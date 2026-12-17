@@ -344,6 +344,10 @@ class TestInstagramAdapterRoutes(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    @staticmethod
+    def _raw_fail(url):
+        raise RuntimeError("Instagram API is not granting access")
+
     def _items(self, kinds):
         out = []
         for i, k in enumerate(kinds):
@@ -375,6 +379,7 @@ class TestInstagramAdapterRoutes(unittest.TestCase):
             return self._items([MediaKind.PHOTO, MediaKind.PHOTO, MediaKind.VIDEO])
 
         with mock.patch.object(self.adapter, "_download_video_ytdlp", ytdlp_fail), \
+             mock.patch.object(self.ig, "extract_instagram_post_media", self._raw_fail), \
              mock.patch.object(self.ig, "fetch_instagram_media", fake_fetch):
             res = run(self.adapter.download(_link(ContentHint.POST), self.workdir))
         self.assertEqual(res.kind, MediaKind.CAROUSEL)
@@ -395,6 +400,7 @@ class TestInstagramAdapterRoutes(unittest.TestCase):
             return []
 
         with mock.patch.object(self.adapter, "_download_video_ytdlp", ytdlp_fail), \
+             mock.patch.object(self.ig, "extract_instagram_post_media", self._raw_fail), \
              mock.patch.object(self.ig, "fetch_instagram_media", gdl_fail), \
              mock.patch.object(self.ig, "fetch_embed_items", no_embed), \
              mock.patch.object(self.ig, "fetch_public_og_meta", no_og):

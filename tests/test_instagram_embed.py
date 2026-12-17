@@ -84,12 +84,110 @@ class TestAdapterUsesEmbed(unittest.TestCase):
         adapter = ig.InstagramAdapter()
         with tempfile.TemporaryDirectory() as d, \
              mock.patch.object(adapter, "_download_video_ytdlp", ytdlp_fail), \
+             mock.patch.object(ig, "extract_instagram_post_media", lambda url: []), \
              mock.patch.object(ig, "fetch_instagram_media", gdl_fail), \
              mock.patch.object(ig, "fetch_embed_items", embed_items), \
              mock.patch.object(ig, "download_http_file", fake_dl):
             res = run(adapter.download(link, Path(d)))
         self.assertEqual(res.kind, MediaKind.CAROUSEL)
         self.assertEqual(len(res.items), 2)
+
+
+RAW_CAROUSEL = {
+    "_type": "playlist",
+    "entries": [
+        {"formats": [], "thumbnails": [
+            {"url": "https://scontent.cdninstagram.com/s150.jpg", "width": 150, "height": 150},
+            {"url": "https://scontent.cdninstagram.com/s1080.jpg", "width": 1080, "height": 1350},
+            {"url": "https://scontent.cdninstagram.com/s640.jpg", "width": 640, "height": 800},
+        ]},
+        {"formats": [
+            {"url": "https://scontent.cdninstagram.com/v480.mp4", "width": 480, "height": 854},
+            {"url": "https://scontent.cdninstagram.com/v720.mp4", "width": 720, "height": 1280},
+            {"url": "https://scontent.cdninstagram.com/dash.m4s", "manifest_url": "x", "width": 1080, "height": 1920},
+        ], "thumbnails": [{"url": "https://scontent.cdninstagram.com/cover.jpg", "width": 720}]},
+    ],
+}
+
+
+class FakeYDL:
+    info = RAW_CAROUSEL
+
+    def __init__(self, opts):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def extract_info(self, url, download=False, process=True):
+        assert process is False, "rasmli postlar uchun process=False bo'lishi shart"
+        return self.info
+
+
+class TestInstagramRawExtraction(unittest.TestCase):
+    def test_carousel_photos_and_progressive_video(self):
+        from services.downloader import ytdlp_engine as eng
+        with mock.patch.object(eng.yt_dlp, "YoutubeDL", FakeYDL):
+            items = eng.extract_instagram_post_media("https://www.instagram.com/p/DgfuIBGCPlx/")
+        self.assertEqual([i["kind"] for i in items], ["photo", "video"])
+        self.assertEqual(items[0]["url"], "https://scontent.cdninstagram.com/s1080.jpg")   # eng katta rasm
+        self.assertEqual(items[1]["url"], "https://scontent.cdninstagram.com/v720.mp4")    # DASH emas, to'liq mp4
+
+    def test_single_photo_post(self):
+        from services.downloader import ytdlp_engine as eng
+
+        class Single(FakeYDL):
+            info = {"formats": [], "thumbnails": [{"url": "https://scontent.cdninstagram.com/p.jpg", "width": 1080}]}
+
+        with mock.patch.object(eng.yt_dlp, "YoutubeDL", Single):
+            items = eng.extract_instagram_post_media("https://www.instagram.com/p/abc/")
+        self.assertEqual(items, [{"kind": "photo", "url": "https://scontent.cdninstagram.com/p.jpg", "width": 1080, "height": None}])
+
+    def _adapter_run(self, raw_items, video_ok=True):
+        from services.downloader.adapters import instagram as ig
+        calls = {"video": 0}
+
+        async def video_dl(link, workdir, supports_music=True, supports_round=True):
+            calls["video"] += 1
+            from services.downloader.models import MediaItem, MediaResult
+            p = Path(workdir) / "v.mp4"
+            p.write_bytes(b"x")
+            return MediaResult(platform=Platform.INSTAGRAM, kind=MediaKind.VIDEO,
+                               items=[MediaItem(kind=MediaKind.VIDEO, path=p)])
+
+        async def fake_dl(url, dest, expected_prefix=None, **kw):
+            Path(dest).write_bytes(b"x" * 2048)
+            return dest
+
+        url = "https://www.instagram.com/p/DgfuIBGCPlx/"
+        link = DetectedLink(raw_url=url, resolved_url=url, normalized_url=url,
+                            platform=Platform.INSTAGRAM, content_hint=ContentHint.POST)
+        adapter = ig.InstagramAdapter()
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(adapter, "_download_video_ytdlp", video_dl), \
+             mock.patch.object(ig, "extract_instagram_post_media", lambda u: raw_items), \
+             mock.patch.object(ig, "download_http_file", fake_dl), \
+             mock.patch.object(ig, "probe_video_dimensions", lambda p: (720, 1280, 9)):
+            res = run(adapter.download(link, Path(d)))
+        return res, calls
+
+    def test_adapter_sends_whole_carousel_without_cookies(self):
+        res, calls = self._adapter_run([
+            {"kind": "photo", "url": "https://scontent.cdninstagram.com/1.jpg"},
+            {"kind": "photo", "url": "https://scontent.cdninstagram.com/2.jpg"},
+            {"kind": "video", "url": "https://scontent.cdninstagram.com/3.mp4"},
+        ])
+        self.assertEqual(res.kind, MediaKind.CAROUSEL)
+        self.assertEqual([i.kind for i in res.items], [MediaKind.PHOTO, MediaKind.PHOTO, MediaKind.VIDEO])
+        self.assertEqual(calls["video"], 0)
+
+    def test_single_video_post_still_uses_best_quality_path(self):
+        res, calls = self._adapter_run([{"kind": "video", "url": "https://scontent.cdninstagram.com/v.mp4"}])
+        self.assertEqual(calls["video"], 1)
+        self.assertEqual(res.kind, MediaKind.VIDEO)
 
 
 if __name__ == "__main__":

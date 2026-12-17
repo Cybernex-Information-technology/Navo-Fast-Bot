@@ -23,6 +23,7 @@ from services.downloader.adapters.instagram_gdl import (
     has_instagram_cookies,
 )
 from services.downloader.media_probe import probe_video_dimensions
+from services.downloader.ytdlp_engine import extract_instagram_post_media
 from services.downloader.models import (
     ContentHint,
     DetectedLink,
@@ -85,7 +86,22 @@ class InstagramAdapter(BaseMediaAdapter):
                     reason=f"instagram_{link.content_hint.value}_failed",
                 )
 
-        # 2. Reels / video post — yt-dlp (eng yuqori sifat)
+        # 2. /p/ post: avval tarkibini aniqlash (rasm, karusel yoki video) — cookie'siz ishlaydi
+        if link.content_hint in (ContentHint.POST, ContentHint.PHOTO, ContentHint.UNKNOWN):
+            try:
+                found = await asyncio.wait_for(
+                    asyncio.to_thread(extract_instagram_post_media, link.normalized_url), timeout=45
+                )
+                only_one_video = len(found) == 1 and found[0]["kind"] == "video"
+                if found and not only_one_video:
+                    items = await self._download_found_items(found[:20], workdir, "ig_post")
+                    if items:
+                        log.info("Instagram post (yt-dlp xom ma'lumot): %d ta element", len(items))
+                        return _result_from_items(link, items)
+            except Exception as e:
+                log.info("Instagram post tarkibini aniqlab bo'lmadi: %s", e)
+
+        # 3. Reels / video post — yt-dlp (eng yuqori sifat)
         ytdlp_err: Exception
         try:
             return await self._download_video_ytdlp(
@@ -98,7 +114,7 @@ class InstagramAdapter(BaseMediaAdapter):
             ytdlp_err = e
             log.info("Instagram yt-dlp urinishi natija bermadi (%s): %s", link.content_hint.value, e)
 
-        # 3. Rasmli post / albom (carousel) — gallery-dl
+        # 4. Rasmli post / albom (carousel) — gallery-dl (cookie bo'lsa)
         gdl_auth_required = False
         try:
             items = await fetch_instagram_media(link.normalized_url, workdir)
@@ -109,7 +125,7 @@ class InstagramAdapter(BaseMediaAdapter):
         except Exception as e:
             log.warning("Instagram gallery-dl kutilmagan xato: %s", e)
 
-        # 4. Cookie'siz zaxira: ochiq "embed" sahifasidagi rasmlar va karusel elementlari
+        # 5. Cookie'siz zaxira: ochiq "embed" sahifasidagi rasmlar va karusel elementlari
         try:
             items = await self._download_embed(link, workdir)
             if items:
@@ -117,7 +133,7 @@ class InstagramAdapter(BaseMediaAdapter):
         except Exception as e:
             log.info("Instagram embed urinishi natija bermadi: %s", e)
 
-        # 5. Zaxira: ochiq postning OpenGraph rasmi
+        # 6. Zaxira: ochiq postning OpenGraph rasmi
         if link.content_hint in (ContentHint.POST, ContentHint.PHOTO, ContentHint.UNKNOWN):
             meta = await fetch_public_og_meta(link.normalized_url)
             og_images = [
@@ -143,25 +159,27 @@ class InstagramAdapter(BaseMediaAdapter):
     async def _download_embed(self, link: DetectedLink, workdir: Path):
         """Embed sahifasidan topilgan rasm/videolarni yuklab olish (20 tagacha)."""
         found = (await fetch_embed_items(link.normalized_url))[:20]
-        if not found:
-            return []
-        embed_dir = workdir / "ig_embed"
-        embed_dir.mkdir(exist_ok=True)
+        return await self._download_found_items(found, workdir, "ig_embed") if found else []
+
+    async def _download_found_items(self, found, workdir: Path, subdir: str):
+        """[{"kind", "url"}] ro'yxatidagi fayllarni SSRF-himoyali yuklovchi bilan parallel yuklash."""
+        target = workdir / subdir
+        target.mkdir(exist_ok=True)
         sem = asyncio.Semaphore(4)
 
         async def _one(idx: int, it):
             is_video = it["kind"] == "video"
-            dest = embed_dir / f"{idx:03d}{'.mp4' if is_video else guess_image_ext(it['url'])}"
+            dest = target / f"{idx:03d}{'.mp4' if is_video else guess_image_ext(it['url'])}"
             async with sem:
                 try:
                     await download_http_file(it["url"], dest, expected_prefix="video" if is_video else "image")
                 except Exception as e:
-                    log.warning("Instagram embed fayli yuklanmadi (%d): %s", idx, e)
+                    log.warning("Instagram fayli yuklanmadi (%s %d): %s", subdir, idx, e)
                     return None
             if is_video:
                 w, h, d = await asyncio.to_thread(probe_video_dimensions, dest)
                 return MediaItem(kind=MediaKind.VIDEO, path=dest, width=w, height=h, duration=d)
-            return MediaItem(kind=MediaKind.PHOTO, path=dest)
+            return MediaItem(kind=MediaKind.PHOTO, path=dest, width=it.get("width"), height=it.get("height"))
 
         results = await asyncio.gather(*(_one(i, it) for i, it in enumerate(found, 1)))
         return [r for r in results if r is not None]

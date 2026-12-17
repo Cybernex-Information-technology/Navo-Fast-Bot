@@ -292,3 +292,38 @@ def search_soundcloud_tracks(query: str, count: int = 10) -> List[Dict[str, Any]
             "rank": idx,
         })
     return results
+
+
+def extract_instagram_post_media(url: str) -> List[Dict[str, Any]]:
+    """
+    Instagram postining barcha elementlarini (rasm va video, karusel bilan) yt-dlp orqali olish.
+    yt-dlp rasmli postlarda "No video formats found" deb to'xtaydi — bu xato faqat formatlarni
+    qayta ishlash bosqichida chiqadi, shuning uchun process=False bilan xom ma'lumot olinadi:
+    rasm — image_versions2 (thumbnails) ning eng kattasi, video — to'g'ridan-to'g'ri mp4 havolasi.
+    Qaytaradi: [{"kind": "photo"|"video", "url", "width", "height"}] (post tartibida).
+    """
+    opts = get_base_ydl_opts("%(id)s.%(ext)s")
+    opts["skip_download"] = True
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False, process=False) or {}
+
+    entries = info.get("entries") if info.get("_type") == "playlist" else [info]
+    items: List[Dict[str, Any]] = []
+    for entry in list(entries or []):
+        if not isinstance(entry, dict):
+            continue
+        progressive = [
+            f for f in (entry.get("formats") or [])
+            if str(f.get("url", "")).startswith("https://")
+            and not f.get("manifest_url")
+            and f.get("vcodec") != "none"
+        ]
+        if progressive:
+            best = max(progressive, key=lambda f: (f.get("width") or 0) * (f.get("height") or 0))
+            items.append({"kind": "video", "url": best["url"], "width": best.get("width"), "height": best.get("height")})
+            continue
+        thumbs = [t for t in (entry.get("thumbnails") or []) if str(t.get("url", "")).startswith("https://")]
+        if thumbs:
+            best = max(thumbs, key=lambda t: (t.get("width") or 0) * (int(t.get("height") or 0)))
+            items.append({"kind": "photo", "url": best["url"], "width": best.get("width"), "height": best.get("height")})
+    return items
