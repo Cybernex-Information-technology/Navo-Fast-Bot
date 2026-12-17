@@ -19,6 +19,7 @@ from services.bot.handlers import (
 )
 from services.bot.middlewares import UserTrackerMiddleware
 from services.downloader.cleaner import cleanup_old_temp_files
+from services.recognizer.speech_service import warmup as whisper_warmup
 
 # Log sozlamalari
 logging.basicConfig(
@@ -76,7 +77,10 @@ async def main():
     dp.include_router(music_router)
     dp.include_router(media_router)
 
-    # 6. Telegramdagi [≡ Menyu] tugmasini avtomatik chiqarish
+    # 6. Ovozli qidiruv modelini (Whisper) fonda oldindan yuklash — botni to'xtatib turmaydi
+    warmup_task = asyncio.create_task(whisper_warmup())
+
+    # 7. Telegramdagi [≡ Menyu] tugmasini avtomatik chiqarish
     await setup_bot_menu(bot)
 
     # Bot ma'lumotlarini olish
@@ -88,6 +92,8 @@ async def main():
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         log.info("Bot to'xtatilmoqda, sessiyalar yopilyapti...")
+        if not warmup_task.done():
+            warmup_task.cancel()
         await bot.session.close()
         await close_db()
 

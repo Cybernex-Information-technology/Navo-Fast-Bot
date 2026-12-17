@@ -1,61 +1,132 @@
 """
-Qo'shiqlarni qidirish va natijalarni formatlash xizmati.
-Hitmotop (studiya MP3) va YouTube natijalarini chiroyli ko'rinishda chiqaradi.
+Qo'shiqlarni qidirish natijalarini SongFast uslubida chiqarish xizmati:
+- Har sahifada 10 tagacha natija: "1. Ijrochi - Qo'shiq 3:41"
+- Ostida 1..10 raqamli tugmalar (2 qator x 5) va ◀ ✖ ▶ navigatsiya qatori
+- Butun natijalar ro'yxati PostgreSQL da sessiya sifatida saqlanadi
+  (bot qayta ishga tushsa ham tugmalar eskirmaydi)
 """
 import html
 import uuid
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from core.database import Database
 
+PAGE_SIZE = 10
+MAX_SESSION_RESULTS = 30
+SESSION_PREFIX = "srch:"
+
 
 def format_duration(sec: int) -> str:
-    """Soniyalarni mm:ss formatiga o'tkazish."""
+    """Soniyalarni m:ss (yoki h:mm:ss) formatiga o'tkazish."""
     if not sec:
         return "--:--"
+    if sec >= 3600:
+        return f"{sec // 3600}:{(sec % 3600) // 60:02d}:{sec % 60:02d}"
     return f"{sec // 60}:{sec % 60:02d}"
 
 
-async def build_search_response(
-    query: str, results: List[Dict[str, Any]]
+def display_name(track: Dict[str, Any]) -> str:
+    """Ro'yxatda ko'rinadigan 'Ijrochi - Qo'shiq' nomi."""
+    display = (track.get("display_title") or track.get("title") or "Nomsiz").strip()
+    artist = (track.get("artist") or "").strip()
+    if artist and artist.lower() not in display.lower():
+        display = f"{artist} - {display}"
+    return display
+
+
+def _compact_track(track: Dict[str, Any]) -> Dict[str, Any]:
+    """Sessiyada saqlash uchun faqat kerakli maydonlar (baza hajmini tejash)."""
+    return {
+        "source": track.get("source", "youtube"),
+        "url": track.get("url") or f"https://www.youtube.com/watch?v={track.get('id', '')}",
+        "title": track.get("title") or display_name(track),
+        "artist": track.get("artist") or "",
+        "duration": int(track.get("duration") or 0),
+        "display": display_name(track)[:90],
+    }
+
+
+async def create_search_session(
+    query: str,
+    results: List[Dict[str, Any]],
+    header: Optional[str] = None,
+) -> str:
+    """Qidiruv natijalarini bazaga saqlab, sessiya ID sini qaytaradi."""
+    sid = uuid.uuid4().hex[:10]
+    await Database.save_button_data(
+        SESSION_PREFIX + sid,
+        {
+            "q": query,
+            "h": header or "",
+            "r": [_compact_track(t) for t in results[:MAX_SESSION_RESULTS]],
+        },
+    )
+    return sid
+
+
+async def load_search_session(sid: str) -> Optional[Dict[str, Any]]:
+    if not sid or len(sid) > 16:
+        return None
+    data = await Database.get_button_data(SESSION_PREFIX + sid)
+    if not data or not isinstance(data.get("r"), list):
+        return None
+    return data
+
+
+def page_count(total: int) -> int:
+    return max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+
+
+def render_results_page(
+    session: Dict[str, Any], sid: str, page: int = 0
 ) -> Tuple[str, InlineKeyboardMarkup]:
-    """
-    Qidiruv natijalari matni va tugmalarini tayyorlash.
-    Har bir tugma ma'lumotlari PostgreSQL bazasida saqlanadi (bot o'chib yonsa ham eskirmaydi).
-    """
-    safe_q = html.escape(query)
-    lines = [f"🎵 <b>{safe_q}</b>\n"]
+    """Sessiyadagi natijalarning bitta sahifasini matn + tugmalar ko'rinishida tayyorlash."""
+    results: List[Dict[str, Any]] = session.get("r") or []
+    pages = page_count(len(results))
+    page = max(0, min(page, pages - 1))
+    start = page * PAGE_SIZE
+    chunk = results[start:start + PAGE_SIZE]
 
-    buttons: List[InlineKeyboardButton] = []
-    for i, r in enumerate(results, 1):
-        display = r.get("display_title") or r.get("title") or "Nomsiz"
-        if r.get("artist") and r["artist"].lower() not in display.lower():
-            display = f"{r['artist']} — {display}"
+    header = session.get("h") or f"🔍 {session.get('q', '')}"
+    lines = [f"<b>{html.escape(header, quote=False)}</b>", ""]
+    for offset, tr in enumerate(chunk):
+        num = start + offset + 1
+        name = html.escape(tr.get("display") or tr.get("title") or "Nomsiz", quote=False)
+        dur = format_duration(int(tr.get("duration") or 0))
+        lines.append(f"<b>{num}.</b> {name} <b>{dur}</b>")
 
-        title_html = html.escape(display[:75])
-        dur = format_duration(int(r.get("duration") or 0))
-        lines.append(f"<b>{i}.</b> {title_html} <b>[{dur}]</b>")
+    footer = "\n👇 <i>Raqamni tanlang — to'liq MP3 yuboriladi</i>"
+    if pages > 1:
+        footer += f"\n📄 {page + 1}/{pages}"
+    lines.append(footer)
 
-        btn_key = uuid.uuid4().hex[:10]
-        await Database.save_button_data(
-            btn_key,
-            {
-                "source": r.get("source", "youtube"),
-                "url": r.get("url") or f"https://www.youtube.com/watch?v={r.get('id', '')}",
-                "title": r.get("title") or display,
-                "artist": r.get("artist") or "",
-                "duration": int(r.get("duration") or 0),
-            },
-        )
-        buttons.append(
-            InlineKeyboardButton(text=str(i), callback_data=f"dl_trk:{btn_key}")
-        )
+    number_buttons = [
+        InlineKeyboardButton(text=str(start + i + 1), callback_data=f"mt:{sid}:{start + i}")
+        for i in range(len(chunk))
+    ]
+    rows: List[List[InlineKeyboardButton]] = [
+        number_buttons[j:j + 5] for j in range(0, len(number_buttons), 5)
+    ]
 
-    lines.append("\n👇 <i>Kerakli raqamni tanlang, to'liq MP3 formatda yuboriladi:</i>")
+    nav: List[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"mp:{sid}:{page - 1}"))
+    nav.append(InlineKeyboardButton(text="❌", callback_data=f"mx:{sid}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton(text="➡️", callback_data=f"mp:{sid}:{page + 1}"))
+    rows.append(nav)
 
-    # 5 tagacha tugmani bir qatorda chiroyli chiqarish
-    rows = [buttons[j:j + 5] for j in range(0, len(buttons), 5)]
-    keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
-    return "\n".join(lines), keyboard
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def build_search_response(
+    query: str,
+    results: List[Dict[str, Any]],
+    header: Optional[str] = None,
+) -> Tuple[str, InlineKeyboardMarkup]:
+    """Yangi qidiruv sessiyasini yaratib, birinchi sahifani qaytarish."""
+    sid = await create_search_session(query, results, header=header)
+    session = {"q": query, "h": header or "", "r": [_compact_track(t) for t in results[:MAX_SESSION_RESULTS]]}
+    return render_results_page(session, sid, 0)

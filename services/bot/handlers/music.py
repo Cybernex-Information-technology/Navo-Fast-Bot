@@ -1,18 +1,28 @@
 """
-Musiqa bilan ishlash bo'limi (@SongFastBot darajasida va undan tezroq):
-- Nom yoki ijrochi bo'yicha qidiruv (Hitmotop + YouTube parallel qidiruv, original xitlar ustun)
-- Videodan to'liq original MP3 qo'shiqni topib berish (ko'p bosqichli Shazam AI + Hitmotop/YouTube)
-- Ovozli xabar (voice) yoki audio/video fayllardan musiqani aniqlash
+Musiqa bilan ishlash bo'limi (@SongFastBot darajasida):
+- Nom yoki ijrochi bo'yicha qidiruv: 10 tadan natija, 1..10 raqamli tugmalar, ◀ ❌ ▶ sahifalash
+- Video ostidagi «Qo'shiqni yuklab olish» — Shazam aniqlagan qo'shiqning to'liq variantlari
+  ro'yxati chiqadi, foydalanuvchi raqamni tanlaydi va to'liq MP3 yuboriladi
+  (videoning 10-15 soniyalik parchasi o'z-o'zidan yuborilmaydi)
+- Ovozli xabar: avval Shazam (qo'shiq yangrayotgan bo'lsa), bo'lmasa Whisper orqali
+  aytilgan so'zni ("Miyagi") matnga aylantirib qidiradi
+- Audio/video fayldan musiqani aniqlash
 - Zaxira (failover) tizimi + per-user rate-limit + xavfsiz Telegram status boshqaruvi
 """
 import asyncio
 import html
 import logging
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from aiogram import Bot, F, Router
-from aiogram.types import CallbackQuery, FSInputFile, Message
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from core.config import (
     BOT_USERNAME,
@@ -31,15 +41,18 @@ from services.bot.utils import (
 )
 from services.downloader.cleaner import temporary_directory
 from services.downloader.music_provider import (
-    download_hitmotop_mp3,
     download_track_with_fallback,
-    find_full_song_candidates,
     make_track_cache_key,
     search_music_tracks,
 )
-from services.downloader.ytdlp_engine import download_audio_file, is_youtube_url
-from services.recognizer.search_service import build_search_response
+from services.downloader.ytdlp_engine import download_audio_file
+from services.recognizer.search_service import (
+    build_search_response,
+    load_search_session,
+    render_results_page,
+)
 from services.recognizer.shazam_service import is_generic_audio, recognize_track
+from services.recognizer.speech_service import transcribe_voice
 
 log = logging.getLogger("music_handler")
 router = Router(name="music")
@@ -50,6 +63,10 @@ MUSIC_LIMITER = UserRateLimiter(max_active=2, min_interval=1.2)
 
 THANKS = "🙏 Bizni tanlaganingiz uchun rahmat!"
 AUDIO_CAPTION = f"🎧 {BOT_USERNAME} orqali yuklab olindi\n{THANKS}"
+
+SEARCH_POOL_SIZE = 30
+# Ovozli xabarda Shazam natijasini STT natijasidan keyin qancha kutish (soniya)
+SHAZAM_GRACE_SEC = 4.0
 
 
 async def animate_audio_progress(status_msg: Message, task: asyncio.Task):
@@ -63,8 +80,45 @@ async def animate_audio_progress(status_msg: Message, task: asyncio.Task):
         await safe_edit_text(status_msg, FUN_PHRASES[idx % len(FUN_PHRASES)])
 
 
+def _not_found_text(query: str) -> str:
+    return (
+        f"😕 «{html.escape(query[:60], quote=False)}» bo'yicha hech narsa topilmadi.\n"
+        "Qo'shiq yoki ijrochi nomini biroz boshqacha yozib ko'ring."
+    )
+
+
+async def show_search_results(
+    status: Optional[Message],
+    fallback: Message,
+    query: str,
+    header: Optional[str] = None,
+    target_artist: str = "",
+    target_title: str = "",
+) -> bool:
+    """Qidiruvni bajarib natijalarni (1-sahifa) status xabari o'rniga chiqarish."""
+    results = await search_music_tracks(
+        query,
+        limit=SEARCH_POOL_SIZE,
+        target_artist=target_artist,
+        target_title=target_title,
+    )
+    if not results:
+        await safe_edit_text(status, _not_found_text(query), parse_mode="HTML", fallback_message=fallback)
+        return False
+
+    text, keyboard = await build_search_response(query, results, header=header)
+    await safe_edit_text(
+        status,
+        text,
+        parse_mode="HTML",
+        reply_markup=keyboard,
+        fallback_message=fallback,
+    )
+    return True
+
+
 async def process_music_search(message: Message, query: str):
-    """Qo'shiq yoki ijrochi nomi bo'yicha ko'p manbali tezkor qidiruv."""
+    """Qo'shiq yoki ijrochi nomi bo'yicha ko'p manbali tezkor qidiruv (SongFast uslubida)."""
     user_id = message.from_user.id
     allowed, reason_msg = MUSIC_LIMITER.acquire(user_id)
     if not allowed:
@@ -74,25 +128,7 @@ async def process_music_search(message: Message, query: str):
     status: Optional[Message] = None
     try:
         status = await message.answer("🔎 Qo'shiq qidirilmoqda...")
-        results = await search_music_tracks(query, limit=5)
-
-        if not results:
-            await safe_edit_text(
-                status,
-                "😕 Hech narsa topilmadi.\n"
-                "Qo'shiq yoki ijrochi nomini biroz boshqacha yozib ko'ring.",
-                fallback_message=message,
-            )
-            return
-
-        text, keyboard = await build_search_response(query, results)
-        await safe_edit_text(
-            status,
-            text,
-            parse_mode="HTML",
-            reply_markup=keyboard,
-            fallback_message=message,
-        )
+        await show_search_results(status, message, query, header=f"🔍 {query}")
     except Exception as e:
         log.exception("Qidiruvda xatolik: %s", e)
         await safe_edit_text(
@@ -218,9 +254,69 @@ async def send_track_mp3(
         MUSIC_LIMITER.release(user_id)
 
 
+# ---------------------------------------------------------------------------
+# Qidiruv natijalari: raqam tanlash, sahifalash, yopish
+# ---------------------------------------------------------------------------
+
+def _parse_cb(data: str, parts: int) -> Optional[List[str]]:
+    chunks = (data or "").split(":")
+    if len(chunks) != parts:
+        return None
+    return chunks
+
+
+@router.callback_query(F.data.startswith("mt:"))
+async def on_pick_result(call: CallbackQuery):
+    """Ro'yxatdan raqam tanlanganda (mt:<sid>:<index>) to'liq MP3 ni yuborish."""
+    parsed = _parse_cb(call.data, 3)
+    if not parsed or not parsed[2].isdigit():
+        await call.answer()
+        return
+    _, sid, idx_str = parsed
+    session = await load_search_session(sid)
+    if not session:
+        await call.answer("⌛ Bu ro'yxat eskirgan, qo'shiq nomini qaytadan yozing.", show_alert=True)
+        return
+
+    results = session.get("r") or []
+    idx = int(idx_str)
+    if idx >= len(results):
+        await call.answer()
+        return
+
+    track = results[idx]
+    await call.answer(f"⏳ {idx + 1}-qo'shiq yuklanmoqda...")
+    await send_track_mp3(call.message, track, call.from_user.id)
+
+
+@router.callback_query(F.data.startswith("mp:"))
+async def on_page_results(call: CallbackQuery):
+    """◀ / ▶ — natijalar sahifasini almashtirish (mp:<sid>:<page>)."""
+    parsed = _parse_cb(call.data, 3)
+    if not parsed or not parsed[2].isdigit():
+        await call.answer()
+        return
+    _, sid, page_str = parsed
+    session = await load_search_session(sid)
+    if not session:
+        await call.answer("⌛ Bu ro'yxat eskirgan, qo'shiq nomini qaytadan yozing.", show_alert=True)
+        return
+
+    text, keyboard = render_results_page(session, sid, int(page_str))
+    await call.answer()
+    await safe_edit_text(call.message, text, parse_mode="HTML", reply_markup=keyboard)
+
+
+@router.callback_query(F.data.startswith("mx:"))
+async def on_close_results(call: CallbackQuery):
+    """❌ — natijalar ro'yxatini yopish (xabarni o'chirish)."""
+    await call.answer()
+    await safe_delete_message(call.message)
+
+
 @router.callback_query(F.data.startswith("dl_trk:"))
 async def on_pick_search_track(call: CallbackQuery):
-    """Qidiruv ro'yxatidan raqam tanlanganda (Hitmotop yoki YouTube, avtomatik failover bilan)."""
+    """Eski (oldingi versiyadagi) qidiruv xabarlaridagi dl_trk tugmalari bilan moslik."""
     await call.answer()
     key = call.data.split(":", 1)[1]
     data = await Database.get_button_data(key)
@@ -247,13 +343,57 @@ async def on_pick_youtube_song(call: CallbackQuery):
     await send_track_mp3(call.message, track, call.from_user.id)
 
 
+# ---------------------------------------------------------------------------
+# Video ostidagi «Qo'shiqni yuklab olish» tugmasi
+# ---------------------------------------------------------------------------
+
+def _original_audio_keyboard(key: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🎧 Videoning asl ovozini yuklash", callback_data=f"dl_orig:{key}")
+    ]])
+
+
+def _song_label(title: str, artist: str) -> str:
+    return f"{artist} — {title}" if artist else title
+
+
+async def _recognize_video_song(url: str, workdir: Path) -> Optional[Tuple[str, str]]:
+    """
+    Video havolasidagi qo'shiqni aniqlash (natija keshlanadi — qayta bosilganda
+    videoni qayta yuklab, Shazam'ga yubormaydi).
+    """
+    cached = await Database.get_cached_media(url, "shazam_track")
+    if cached:
+        _, extra = cached
+        if extra and extra.get("title"):
+            return extra["title"], extra.get("artist", "")
+
+    async with AUDIO_SEMAPHORE:
+        info, audio_clip = await asyncio.to_thread(download_audio_file, url, workdir)
+
+    recognized = await recognize_track(audio_clip, media_info=info)
+    if recognized:
+        title, artist = recognized
+        clean_artist = artist if not is_generic_audio(artist) else ""
+        await Database.set_cached_media(
+            url=url,
+            media_type="shazam_track",
+            file_id="",
+            title=title,
+            extra={"title": title, "artist": clean_artist},
+        )
+        return title, clean_artist
+    return None
+
+
 @router.callback_query(F.data.startswith("dl_aud:"))
 async def on_extract_song_from_video(call: CallbackQuery):
     """
-    Video ostidagi «Qo'shiqni yuklab olish (To'liq MP3)» tugmasi bosilganda:
-    1. Keshda tayyor to'liq MP3 bo'lsa darhol yuboradi.
-    2. YouTube uzun klip bo'lsa qayta yuklamasdan tayyor MP3 ni yuboradi.
-    3. Qisqa video/reel bo'lsa Shazam AI orqali aniqlab to'liq original MP3 ni yuklaydi.
+    Video ostidagi «Qo'shiqni yuklab olish (To'liq MP3)» tugmasi:
+    1. Videodagi qo'shiq Shazam AI (ko'p bosqichli) orqali aniqlanadi.
+    2. Shu qo'shiqning to'liq variantlari 1..10 raqamli ro'yxat ko'rinishida chiqadi.
+    3. Foydalanuvchi raqamni tanlaydi — to'liq MP3 yuboriladi.
+    Qo'shiq aniqlanmasa — parcha jimgina yuborilmaydi, foydalanuvchiga tanlov beriladi.
     """
     await call.answer()
     key = call.data.split(":", 1)[1]
@@ -265,25 +405,6 @@ async def on_extract_song_from_video(call: CallbackQuery):
 
     url = data["url"]
     user_id = call.from_user.id
-    keyboard = make_promo_keyboard()
-
-    # 1. Keshda bu video uchun tayyor to'liq qo'shiq file_id bormi?
-    cached_full = await Database.get_cached_media(url, "full_song_mp3")
-    if cached_full:
-        file_id, extra = cached_full
-        if file_id:
-            try:
-                await call.message.answer_audio(
-                    audio=file_id,
-                    title=(extra.get("title") if extra else None),
-                    performer=(extra.get("artist") if extra else None),
-                    caption=AUDIO_CAPTION,
-                    reply_markup=keyboard,
-                )
-                await Database.increment_user_downloads(user_id, "audio")
-                return
-            except Exception as e:
-                log.warning("Keshdagi full_song_mp3 yuborilmadi: %s", e)
 
     allowed, reason_msg = MUSIC_LIMITER.acquire(user_id)
     if not allowed:
@@ -294,177 +415,82 @@ async def on_extract_song_from_video(call: CallbackQuery):
     try:
         status = await call.message.answer("🎧 Videodagi qo'shiq aniqlanmoqda (Shazam AI)...")
         with temporary_directory("navo_shz_") as workdir:
-            # 2. Videoning audiosini ajratib olish
+            recognized = await _recognize_video_song(url, workdir)
+
+        if not recognized:
+            await safe_edit_text(
+                status,
+                "😕 Videodagi qo'shiq aniqlanmadi (ovoz juda past, nutq yoki aralash musiqa bo'lishi mumkin).\n\n"
+                "✍️ Qo'shiq yoki ijrochi nomini yozing\n"
+                "🎙 yoki ovozli xabarda ayting — bot topib beradi.",
+                reply_markup=_original_audio_keyboard(key),
+                fallback_message=call.message,
+            )
+            return
+
+        title, artist = recognized
+        label = _song_label(title, artist)
+        await safe_edit_text(
+            status,
+            f"✨ <b>Topildi:</b> {html.escape(label, quote=False)}\n🔎 To'liq variantlari qidirilmoqda...",
+            parse_mode="HTML",
+        )
+
+        found = await show_search_results(
+            status,
+            call.message,
+            query=f"{artist} {title}".strip(),
+            header=f"🎵 Videodagi qo'shiq: {label}",
+            target_artist=artist,
+            target_title=title,
+        )
+        if not found:
+            # Ijrochi bilan topilmasa, faqat qo'shiq nomi bilan yana bir urinish
+            if artist and len(title) >= 3:
+                await show_search_results(
+                    status,
+                    call.message,
+                    query=title,
+                    header=f"🎵 Videodagi qo'shiq: {label}",
+                    target_artist=artist,
+                    target_title=title,
+                )
+
+    except Exception as e:
+        log.exception("Videodagi qo'shiqni aniqlashda xatolik: %s", e)
+        await safe_edit_text(
+            status,
+            "⚠️ Qo'shiqni aniqlashda xatolik yuz berdi. Qo'shiq nomini yozib qidirib ko'ring.",
+            fallback_message=call.message,
+        )
+    finally:
+        MUSIC_LIMITER.release(user_id)
+
+
+@router.callback_query(F.data.startswith("dl_orig:"))
+async def on_send_original_audio(call: CallbackQuery):
+    """Foydalanuvchi o'zi so'rasa — videoning asl ovozini (parchani) MP3 qilib yuborish."""
+    await call.answer()
+    key = call.data.split(":", 1)[1]
+    data = await Database.get_button_data(key)
+    if not data or "url" not in data:
+        await call.message.answer("⌛ Bu havola eskirgan, videoni botga qaytadan yuboring.")
+        return
+
+    url = data["url"]
+    user_id = call.from_user.id
+    allowed, reason_msg = MUSIC_LIMITER.acquire(user_id)
+    if not allowed:
+        await call.message.answer(reason_msg)
+        return
+
+    status: Optional[Message] = None
+    try:
+        status = await call.message.answer("⏳ Videoning asl ovozi tayyorlanmoqda...")
+        with temporary_directory("navo_orig_") as workdir:
             async with AUDIO_SEMAPHORE:
                 info, audio_clip = await asyncio.to_thread(download_audio_file, url, workdir)
 
-            # 2.5. YouTube dagi tayyor to'liq qo'shiq/klip bo'lsa (90s..15min), qayta yuklamasdan yuborish
-            clip_duration = int(info.get("duration") or 0)
-            if is_youtube_url(url) and 90 <= clip_duration <= 900 and audio_clip.stat().st_size <= MAX_BYTES:
-                yt_title = info.get("track") or info.get("title") or "Musiqa"
-                yt_artist = info.get("artist") or info.get("uploader") or TEAM_NAME
-                sent_msg = await call.message.answer_audio(
-                    audio=FSInputFile(audio_clip),
-                    title=yt_title,
-                    performer=yt_artist,
-                    duration=clip_duration,
-                    caption=AUDIO_CAPTION,
-                    reply_markup=keyboard,
-                )
-                if sent_msg.audio:
-                    await Database.set_cached_media(
-                        url=url,
-                        media_type="full_song_mp3",
-                        file_id=sent_msg.audio.file_id,
-                        title=yt_title,
-                        extra={"title": yt_title, "artist": yt_artist},
-                    )
-                    norm_k = make_track_cache_key(yt_title, yt_artist)
-                    if norm_k:
-                        await Database.set_cached_media(
-                            url=norm_k,
-                            media_type="audio",
-                            file_id=sent_msg.audio.file_id,
-                            title=yt_title,
-                            extra={"title": yt_title, "artist": yt_artist},
-                        )
-                await Database.increment_user_downloads(user_id, "audio")
-                await safe_delete_message(status)
-                return
-
-            # 3. Musiqani aniqlash (metama'lumot -> ko'p bosqichli Shazam -> sarlavha)
-            recognized = await recognize_track(audio_clip, media_info=info)
-
-            if recognized:
-                title, artist = recognized
-                clean_artist = artist if not is_generic_audio(artist) else ""
-                safe_title = html.escape(title)
-                safe_artist = html.escape(clean_artist)
-                label = f"{safe_artist} — {safe_title}" if safe_artist else safe_title
-
-                # Avval normalizatsiyalangan qo'shiq nomi keshda bormi tekshirish
-                norm_k = make_track_cache_key(title, clean_artist)
-                if norm_k:
-                    cached_norm = await Database.get_cached_media(norm_k, "audio")
-                    if cached_norm and cached_norm[0]:
-                        try:
-                            await call.message.answer_audio(
-                                audio=cached_norm[0],
-                                title=title,
-                                performer=clean_artist or TEAM_NAME,
-                                caption=AUDIO_CAPTION,
-                                reply_markup=keyboard,
-                            )
-                            await Database.set_cached_media(
-                                url=url,
-                                media_type="full_song_mp3",
-                                file_id=cached_norm[0],
-                                title=title,
-                                extra={"title": title, "artist": clean_artist},
-                            )
-                            await Database.increment_user_downloads(user_id, "audio")
-                            await safe_delete_message(status)
-                            return
-                        except Exception as e:
-                            log.warning("Keshdagi norm audio yuborilmadi: %s", e)
-
-                await safe_edit_text(
-                    status,
-                    f"✨ <b>Topildi:</b> {label}\n"
-                    "🚀 <b>To'liq original MP3 yuklanmoqda...</b>",
-                    parse_mode="HTML",
-                )
-
-                # 4. Hitmotop + YouTube dan to'liq original MP3 nomzodlarini qidirish
-                candidates = await find_full_song_candidates(title, clean_artist)
-                log.info("Topilgan to'liq qo'shiq nomzodlari (%s): %d ta", label, len(candidates))
-
-                for idx_c, cand in enumerate(candidates):
-                    cand_dir = workdir / f"cand_{idx_c}"
-                    cand_dir.mkdir(exist_ok=True)
-                    try:
-                        async with AUDIO_SEMAPHORE:
-                            if cand.get("source") == "hitmotop":
-                                full_path = await download_hitmotop_mp3(cand["url"], cand_dir)
-                                full_dur = int(cand.get("duration") or 0) or None
-                            else:
-                                yt_info, full_path = await asyncio.to_thread(
-                                    download_audio_file, cand["url"], cand_dir
-                                )
-                                full_dur = int(yt_info.get("duration") or cand.get("duration") or 0) or None
-
-                        if full_path.stat().st_size > MAX_BYTES:
-                            continue
-
-                        sent_msg = await call.message.answer_audio(
-                            audio=FSInputFile(full_path),
-                            title=title,
-                            performer=clean_artist or cand.get("artist") or TEAM_NAME,
-                            duration=full_dur,
-                            caption=AUDIO_CAPTION,
-                            reply_markup=keyboard,
-                        )
-
-                        if sent_msg.audio:
-                            await Database.set_cached_media(
-                                url=url,
-                                media_type="full_song_mp3",
-                                file_id=sent_msg.audio.file_id,
-                                title=title,
-                                extra={"title": title, "artist": clean_artist},
-                            )
-                            if norm_k:
-                                await Database.set_cached_media(
-                                    url=norm_k,
-                                    media_type="audio",
-                                    file_id=sent_msg.audio.file_id,
-                                    title=title,
-                                    extra={"title": title, "artist": clean_artist},
-                                )
-
-                        await Database.increment_user_downloads(user_id, "audio")
-                        await safe_delete_message(status)
-                        return
-
-                    except Exception as cand_err:
-                        log.warning(
-                            "Nomzod yuklanmadi (%s / %s): %s",
-                            cand.get("source"),
-                            cand.get("title"),
-                            cand_err,
-                        )
-                        continue
-
-                # Agar Shazam nomi topgan bo'lsa-yu, barcha manbalardan yuklab bo'lmasa
-                if audio_clip.stat().st_size > MAX_BYTES:
-                    await safe_edit_text(
-                        status,
-                        f"🎵 <b>Aniqlangan qo'shiq:</b> {label}\n"
-                        "😕 Fayl hajmi Telegram limitidan (50 MB) oshib ketdi. Qo'shiq nomini yozib qidirib ko'ring.",
-                        parse_mode="HTML",
-                        fallback_message=call.message,
-                    )
-                    return
-
-                duration = int(info.get("duration") or 0) or None
-                await safe_delete_message(status)
-                await call.message.answer_audio(
-                    audio=FSInputFile(audio_clip),
-                    title=title,
-                    performer=clean_artist or TEAM_NAME,
-                    duration=duration,
-                    caption=(
-                        f"🎵 <b>Aniqlangan qo'shiq:</b> {label}\n"
-                        f"{AUDIO_CAPTION}\n\n"
-                        "ℹ️ <i>To'liq versiyasini yuklashda vaqtincha cheklov bo'ldi, "
-                        "hozircha videoning asl audiosi yuborildi. Qo'shiq nomini yozib qidirib ko'ring.</i>"
-                    ),
-                    parse_mode="HTML",
-                    reply_markup=keyboard,
-                )
-                return
-
-            # 5. Videoda alohida qo'shiq bo'lmasa (nutq/hazil/effekt)
             if audio_clip.stat().st_size > MAX_BYTES:
                 await safe_edit_text(
                     status,
@@ -473,38 +499,80 @@ async def on_extract_song_from_video(call: CallbackQuery):
                 )
                 return
 
-            duration = int(info.get("duration") or 0) or None
-            await safe_delete_message(status)
             await call.message.answer_audio(
                 audio=FSInputFile(audio_clip),
-                title=info.get("title") or "Original Sound",
+                title=(info.get("title") or "Original Sound")[:64],
                 performer=TEAM_NAME,
-                duration=duration,
-                caption=(
-                    f"{AUDIO_CAPTION}\n\n"
-                    "ℹ️ <i>Videoda alohida qo'shiq aniqlanmadi (asl ovozi yuborildi).\n"
-                    "Boshqa qo'shiq kerak bo'lsa uning nomini yozib yuboring.</i>"
-                ),
-                parse_mode="HTML",
-                reply_markup=keyboard,
+                duration=int(info.get("duration") or 0) or None,
+                caption=AUDIO_CAPTION,
+                reply_markup=make_promo_keyboard(),
             )
-
+            await Database.increment_user_downloads(user_id, "audio")
+            await safe_delete_message(status)
     except Exception as e:
-        log.exception("Audioni ajratishda xatolik: %s", e)
+        log.exception("Asl ovozni yuborishda xato: %s", e)
         await safe_edit_text(
             status,
-            "⚠️ Qo'shiqni ajratib olishda xatolik yuz berdi.",
+            "⚠️ Videoning asl ovozini yuklab bo'lmadi.",
             fallback_message=call.message,
         )
     finally:
         MUSIC_LIMITER.release(user_id)
 
 
+# ---------------------------------------------------------------------------
+# Ovozli xabar / audio / video fayl
+# ---------------------------------------------------------------------------
+
+def _task_value(task: "asyncio.Task[Any]") -> Any:
+    """Tugagan vazifa natijasini xavfsiz olish (xato yoki bekor qilingan bo'lsa None)."""
+    if not task.done() or task.cancelled():
+        return None
+    if task.exception() is not None:
+        log.warning("Fon vazifasi xato bilan tugadi: %s", task.exception())
+        return None
+    return task.result()
+
+
+async def _recognize_voice(sample_path: Path) -> Tuple[Optional[Tuple[str, str]], Optional[str]]:
+    """
+    Ovozli xabar uchun Shazam va Whisper'ni parallel ishga tushiradi.
+    Qaytaradi: (shazam_natija, aytilgan_matn). Shazam topsa — u ustun.
+    """
+    shazam_task = asyncio.create_task(recognize_track(sample_path))
+    stt_task = asyncio.create_task(transcribe_voice(sample_path))
+    try:
+        await asyncio.wait({shazam_task, stt_task}, timeout=45.0, return_when=asyncio.FIRST_COMPLETED)
+
+        found = _task_value(shazam_task)
+        if found:
+            return found, None
+
+        # Whisper natijasini kutish
+        await asyncio.wait({stt_task}, timeout=45.0)
+        spoken = _task_value(stt_task)
+
+        if not shazam_task.done():
+            # Matn tayyor — Shazam'ga qisqa imkon beramiz (qo'shiq yozib yuborilgan bo'lishi mumkin)
+            grace = SHAZAM_GRACE_SEC if spoken else 40.0
+            await asyncio.wait({shazam_task}, timeout=grace)
+
+        found = _task_value(shazam_task)
+        if found:
+            return found, None
+        return None, spoken
+    finally:
+        for t in (shazam_task, stt_task):
+            if not t.done():
+                t.cancel()
+
+
 @router.message(F.voice | F.audio | F.video | F.video_note)
 async def on_user_media_message(message: Message, bot: Bot):
     """
-    Foydalanuvchi ovozli xabar, audio yoki video fayl yuborganda
-    musiqani aniqlab to'liq variantini topib berish.
+    Foydalanuvchi ovozli xabar, audio yoki video fayl yuborganda:
+    - Ichida qo'shiq yangrasa — Shazam aniqlaydi va to'liq variantlar ro'yxati chiqadi.
+    - Ovozli xabarda ijrochi/qo'shiq nomi aytilsa ("Miyagi") — Whisper matnga aylantiradi va qidiradi.
     """
     media = message.voice or message.audio or message.video or message.video_note
     if not media:
@@ -521,9 +589,12 @@ async def on_user_media_message(message: Message, bot: Bot):
         await message.answer(reason_msg)
         return
 
+    is_voice = message.voice is not None
     status: Optional[Message] = None
     try:
-        status = await message.answer("🎧 Musiqa aniqlanmoqda (Shazam AI)...")
+        status = await message.answer(
+            "🎙 Ovozli xabar tahlil qilinmoqda..." if is_voice else "🎧 Musiqa aniqlanmoqda (Shazam AI)..."
+        )
         with temporary_directory("navo_identify_") as workdir:
             ext = ".mp4" if (message.video or message.video_note) else ".ogg"
             if message.audio and message.audio.file_name:
@@ -532,46 +603,47 @@ async def on_user_media_message(message: Message, bot: Bot):
             sample_path = workdir / f"input{ext}"
             await bot.download(media, destination=sample_path)
 
-            recognized = await recognize_track(sample_path)
-            if not recognized:
-                await safe_edit_text(
-                    status,
-                    "😕 Musiqa aniqlanmadi.\n"
-                    "Iltimos, musiqa aniqroq eshitiladigan 10-15 soniyalik parcha yuboring yoki qo'shiq nomini yozing.",
-                    fallback_message=message,
-                )
-                return
+            spoken: Optional[str] = None
+            if is_voice:
+                recognized, spoken = await _recognize_voice(sample_path)
+            else:
+                recognized = await recognize_track(sample_path)
 
+        if recognized:
             title, artist = recognized
-            safe_title = html.escape(title)
-            safe_artist = html.escape(artist)
-            query = f"{artist} {title}".strip()
-            label = f"{safe_artist} — {safe_title}" if safe_artist else safe_title
-
+            clean_artist = artist if not is_generic_audio(artist) else ""
+            label = _song_label(title, clean_artist)
             await safe_edit_text(
                 status,
-                f"✨ <b>Topildi:</b> {label}\n🔎 To'liq MP3 variantlari qidirilmoqda...",
+                f"✨ <b>Topildi:</b> {html.escape(label, quote=False)}\n🔎 To'liq variantlari qidirilmoqda...",
                 parse_mode="HTML",
             )
+            await show_search_results(
+                status,
+                message,
+                query=f"{clean_artist} {title}".strip(),
+                header=f"🎵 {label}",
+                target_artist=clean_artist,
+                target_title=title,
+            )
+            return
 
-            results = await search_music_tracks(query, limit=5)
-            if not results:
-                await safe_edit_text(
-                    status,
-                    f"🎵 <b>{label}</b>\n😕 To'liq audio topilmadi.",
-                    parse_mode="HTML",
-                    fallback_message=message,
-                )
-                return
-
-            text, keyboard = await build_search_response(f"{artist} — {title}".strip(" —"), results)
+        if spoken:
             await safe_edit_text(
                 status,
-                text,
+                f"🎙 Siz aytdingiz: «{html.escape(spoken, quote=False)}»\n🔎 Qidirilmoqda...",
                 parse_mode="HTML",
-                reply_markup=keyboard,
-                fallback_message=message,
             )
+            await show_search_results(status, message, query=spoken, header=f"🎙 {spoken}")
+            return
+
+        await safe_edit_text(
+            status,
+            "😕 Musiqa aniqlanmadi.\n"
+            "Qo'shiq aniqroq eshitiladigan 10-15 soniyalik parcha yuboring,\n"
+            "yoki ovozli xabarda ijrochi/qo'shiq nomini aniq ayting (masalan: «Miyagi»).",
+            fallback_message=message,
+        )
 
     except Exception as e:
         log.exception("Media faylni aniqlashda xato: %s", e)

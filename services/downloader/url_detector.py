@@ -35,7 +35,7 @@ SHORTLINK_HOSTS: Set[str] = {
 KEEP_QUERY_PARAMS: Dict[Platform, Set[str]] = {
     Platform.YOUTUBE: {"v", "t"},
     Platform.FACEBOOK: {"v", "story_fbid", "id", "fbid"},
-    Platform.INSTAGRAM: set(),
+    Platform.INSTAGRAM: {"story_media_id"},
     Platform.TIKTOK: set(),
     Platform.TWITTER: set(),
     Platform.PINTEREST: set(),
@@ -77,7 +77,7 @@ def classify_url(url: str) -> Tuple[Platform, ContentHint]:
 
     # 1. Instagram
     if host in ("instagram.com", "instagr.am") or host.endswith(".instagram.com"):
-        if "/stories/highlights/" in path:
+        if "/stories/highlights/" in path or path.startswith("/s/aglnagxpz2h0"):  # base64("highlight")
             return Platform.INSTAGRAM, ContentHint.HIGHLIGHT
         if "/stories/" in path:
             return Platform.INSTAGRAM, ContentHint.STORY
@@ -203,8 +203,15 @@ async def detect_url(raw_url: str, resolve_redirects: bool = True) -> DetectedLi
     cleaned = validate_public_url(raw_url.strip().rstrip(".,)>]}"))
     parsed = urlparse(cleaned)
     raw_host = (parsed.hostname or "").lower()
-    is_short = raw_host in SHORTLINK_HOSTS or (
-        raw_host.endswith(".reddit.com") and "/s/" in (parsed.path or "")
+    raw_path = parsed.path or ""
+    is_short = (
+        raw_host in SHORTLINK_HOSTS
+        or (raw_host.endswith(".reddit.com") and "/s/" in raw_path)
+        # Instagram "Ulashish" havolalari: instagram.com/share/<kod> → /reel/... yoki /p/...
+        or (
+            (raw_host == "instagram.com" or raw_host.endswith(".instagram.com"))
+            and raw_path.startswith("/share/")
+        )
     )
 
     resolved = cleaned

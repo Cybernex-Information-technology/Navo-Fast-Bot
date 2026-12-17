@@ -335,21 +335,32 @@ async def _safe_youtube_search(query: str, count: int = 6) -> List[Dict[str, Any
         return []
 
 
-async def search_music_tracks(query: str, limit: int = 5) -> List[Dict[str, Any]]:
+async def search_music_tracks(
+    query: str,
+    limit: int = 30,
+    target_artist: str = "",
+    target_title: str = "",
+) -> List[Dict[str, Any]]:
     """
-    Foydalanuvchi qo'shiq yoki ijrochi nomini yozganda:
+    Foydalanuvchi qo'shiq yoki ijrochi nomini yozganda (yoki Shazam/ovoz orqali aniqlanganda):
     Hitmotop va YouTube dan parallel qidirib, original qo'shiqlarni yuqoriga chiqaradi.
+    limit — sahifalash uchun umumiy natijalar soni (har sahifada 10 tadan ko'rsatiladi).
     """
     hm_res, yt_res = await asyncio.gather(
-        search_hitmotop(query, limit=10),
-        _safe_youtube_search(query, count=6),
+        search_hitmotop(query, limit=20),
+        _safe_youtube_search(query, count=15),
     )
 
     combined = list(hm_res) + list(yt_res)
     if not combined:
         return []
 
-    combined.sort(key=lambda tr: _score_track(tr, query), reverse=True)
+    combined.sort(
+        key=lambda tr: _score_track(
+            tr, query, target_artist=target_artist, target_title=target_title
+        ),
+        reverse=True,
+    )
 
     final: List[Dict[str, Any]] = []
     seen_keys = set()

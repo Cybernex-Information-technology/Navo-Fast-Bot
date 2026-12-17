@@ -49,7 +49,8 @@ def get_base_ydl_opts(
         "outtmpl": outtmpl,
         "noplaylist": True,
         "quiet": True,
-        "no_warnings": True,
+        # Ogohlantirishlar logga chiqsin (JS runtime, cookie, SABR kabi muammolarni ko'rish uchun)
+        "no_warnings": False,
         "concurrent_fragment_downloads": 8,
         "socket_timeout": 25,
         "retries": 2,

@@ -9,20 +9,27 @@
 1. **🎬 Yuqori Sifatli Video (1080p gacha):**
    - Video sifati avvalgidek 360p ga tushib ketmaydi.
    - Vertikal videolarda (Instagram Reels, TikTok, YouTube Shorts) eni-bo'yi cho'zilib ketishi yoki qora hoshiyalar (black bars) paydo bo'lishining oldi olingan (`ffprobe` o'lchamlar tahlili).
-2. **🎵 To'liq MP3 Qo'shiq:**
-   - Videodan faqat 15 soniyalik parcha emas, butun original to'liq qo'shiq topib beriladi.
-   - Metama'lumotlar tahlili + Shazam sun'iy intellekti integratsiya qilingan.
-3. **⚡ Tugmalar Hech Qachon Eskirmaydi:**
+2. **🎵 To'liq MP3 Qo'shiq (SongFast uslubida):**
+   - Video ostidagi «Qo'shiqni yuklab olish» — Shazam aniqlagan qo'shiqning to'liq variantlari
+     `1. Ijrochi - Nom 3:41` ro'yxati bilan chiqadi, raqam tanlanganda to'liq MP3 yuboriladi.
+   - Qo'shiq aniqlanmasa parcha o'z-o'zidan yuborilmaydi — «asl ovozni yuklash» tugmasi taklif qilinadi.
+   - Nom bo'yicha qidiruv: 30 tagacha natija, 10 tadan sahifa, 1..10 tugmalar va ⬅️ ❌ ➡️ navigatsiya.
+   - 🎙 Ovozli qidiruv: ovozli xabarda «Miyagi» desangiz — Whisper (serverda, bepul) matnga aylantirib qidiradi;
+     qo'shiq yozib yuborilsa — Shazam aniqlaydi.
+3. **📸 Instagram to'liq:**
+   - Reels — cookie bilan eng tiniq (1080p) video; rasmli postlar va albomlar (20 tagacha); Stories va Highlights.
+   - `instagram.com/share/...` va highlight ulashish havolalari ham taniladi.
+4. **⚡ Tugmalar Hech Qachon Eskirmaydi:**
    - Server qayta ishga tushganda yoki bot to'xtab qolganda `Bu tugma eskirgan...` xatosi chiqmaydi (to'g'ridan-to'g'ri YouTube ID va PostgreSQL bazasi).
-4. **📊 To'liq Admin Panel va Statistika:**
+5. **📊 To'liq Admin Panel va Statistika:**
    - `/admin` yoki `/stat` orqali jami foydalanuvchilar soni, 24 soatlik faol odamlar va yuklashlar statistikasi.
    - `/broadcast <matn>` orqali barcha foydalanuvchilarga xabar tarqatish.
-5. **🛡️ Server IP Bloklanishlaridan Himoya:**
+6. **🛡️ Server IP Bloklanishlaridan Himoya:**
    - YouTube `429 Too Many Requests` yoki `Sign in to confirm you're not a bot` muammolari uchun proksi va `cookies.txt` qo'llab-quvvatlanadi.
-6. **💾 Ma'lumotlar Bazasi (PostgreSQL):**
+7. **💾 Ma'lumotlar Bazasi (PostgreSQL):**
    - `asyncpg` connection pool, ulanish `.env` dagi `DATABASE_URL` orqali.
    - Eski SQLite (`data/bot.db`) ma'lumotlarini ko'chirish: `python scripts/migrate_sqlite_to_postgres.py data/bot.db`
-7. **🎉 Kreativ va Xushchaqchaq Yuklash Xabarlari:**
+8. **🎉 Kreativ va Xushchaqchaq Yuklash Xabarlari:**
    - Yuklash jarayonida kayfiyatni ko'taruvchi qiziqarli gaplar almashib turadi.
 
 ---
@@ -114,6 +121,25 @@ Agar serveringizda `Musiqani yuklab bo'lmadi` yoki `Sign in` xatosi chiqsa:
    COOKIES_FILE=cookies.txt
    ```
 5. Botni qayta ishga tushiring. Shundan so'ng hech qachon cheklovga tushmaysiz!
+
+---
+
+## 🍪 Cookie fayli (YouTube + Instagram) va ovozli qidiruv
+
+1. Qo'shimcha (asosiy emas!) YouTube va Instagram akkauntlariga brauzerning inkognito oynasida kiring.
+2. «Get cookies.txt LOCALLY» kengaytmasi bilan youtube.com va instagram.com cookie'larini **Export** qiling
+   (Netscape formatida), ikkalasini bitta `cookies.txt` fayliga birlashtiring, inkognito oynani yoping.
+3. Serverda loyiha papkasidagi `cookies.txt` ga qo'ying (u GitHub ga yuklanmaydi, docker-compose uni ulaydi).
+4. `.env` da: `COOKIES_FILE=/app/cookies.txt`
+5. Ovozli qidiruv: `WHISPER_ENABLED=true`, `WHISPER_MODEL=base` (~400 MB RAM). Aniqroq natija uchun `small` (~1 GB).
+   Model birinchi ishga tushishda `data/whisper` ga bir marta yuklanadi.
+
+Tekshirish:
+```bash
+docker exec navo_fast_bot deno --version
+docker exec navo_fast_bot yt-dlp --cookies /app/cookies.txt -F "https://www.youtube.com/watch?v=jV-ECJJf19w"
+docker exec navo_fast_bot python -m gallery_dl -j --cookies /app/cookies.txt "https://www.instagram.com/p/<POST_KOD>/" | head -40
+```
 
 ---
 

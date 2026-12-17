@@ -41,6 +41,16 @@ COOKIES_FILE = os.getenv("COOKIES_FILE", "").strip() or None
 if COOKIES_FILE and not Path(COOKIES_FILE).is_file():
     COOKIES_FILE = None
 
+# Ovozli qidiruv (faster-whisper, serverning o'zida ishlaydi)
+# WHISPER_MODEL: tiny | base | small | medium  (base ~400 MB RAM; small aniqroq, ~1 GB RAM)
+WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base").strip() or "base"
+WHISPER_THREADS = int(os.getenv("WHISPER_THREADS", "2"))
+WHISPER_CACHE_DIR = os.getenv("WHISPER_CACHE_DIR", str(DATA_DIR / "whisper")).strip()
+
+# Instagram: stories/highlights va rasmli postlar uchun gallery-dl (cookie fayli COOKIES_FILE dan olinadi)
+INSTAGRAM_MAX_ITEMS = int(os.getenv("INSTAGRAM_MAX_ITEMS", "20"))
+
 # Cheklovlar
 MAX_BYTES = 49 * 1024 * 1024  # Telegram Bot API limiti (50 MB)
 MAX_AUDIO_MINUTES = 25
