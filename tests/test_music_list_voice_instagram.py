@@ -230,6 +230,18 @@ class TestTranscriptCleaning(unittest.TestCase):
                 self.assertEqual(speech_service._transcribe_sync(sample), "Miyagi")
             self.assertIs(seen["type"], np.ndarray)
 
+    def test_artist_name_correction(self):
+        from services.recognizer.artist_names import correct_artist_query as fix
+        self.assertEqual(fix("Шахзода"), ("Shahzoda", "Shahzoda"))
+        self.assertEqual(fix("Мияги"), ("Miyagi", "Miyagi"))
+        self.assertEqual(fix("Hamdam Sobirov"), ("Xamdam Sobirov", "Xamdam Sobirov"))
+        self.assertEqual(fix("shaxzoda ko'zlarim"), ("Shahzoda ko'zlarim", "Shahzoda"))
+        self.assertEqual(fix("lola yo'ldosheva"), ("Lola Yuldasheva", "Lola Yuldasheva"))
+        # Ro'yxatda yo'q so'zlar va qisqa o'xshash so'zlar o'zgarmaydi
+        self.assertEqual(fix("Ойдин тун"), ("Ойдин тун", None))
+        self.assertEqual(fix("siz"), ("siz", None))
+        self.assertEqual(fix("mana"), ("mana", None))
+
     def test_transcribe_returns_none_when_disabled(self):
         from services.recognizer import speech_service
         with mock.patch.object(speech_service, "WHISPER_ENABLED", False):

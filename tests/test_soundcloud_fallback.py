@@ -28,11 +28,35 @@ class TestSoundCloudFallback(unittest.TestCase):
     def setUp(self):
         from services.downloader import music_provider as mp
         self.mp = mp
+        mp._youtube_blocked_until = 0.0  # har bir test toza holatdan boshlansin
         self.tmp = tempfile.TemporaryDirectory()
         self.out = Path(self.tmp.name)
 
     def tearDown(self):
+        self.mp._youtube_blocked_until = 0.0
         self.tmp.cleanup()
+
+    def test_youtube_breaker_skips_blocked_youtube_and_ranks_it_lower(self):
+        yt = {"source": "youtube", "title": "Miyagi - Kosandra", "artist": "Miyagi", "duration": 221, "rank": 0}
+        sc = {"source": "soundcloud", "title": "Kosandra", "artist": "Miyagi", "duration": 221, "rank": 0}
+        self.assertFalse(self.mp.youtube_download_blocked())
+        self.mp.note_youtube_result(RuntimeError("Some other network error"))
+        self.assertFalse(self.mp.youtube_download_blocked())
+        self.mp.note_youtube_result(RuntimeError("ERROR: Sign in to confirm you're not a bot"))
+        self.assertTrue(self.mp.youtube_download_blocked())
+        self.assertGreater(self.mp._score_track(sc, "Miyagi Kosandra"), self.mp._score_track(yt, "Miyagi Kosandra"))
+        self.mp.note_youtube_result(None)
+        self.assertFalse(self.mp.youtube_download_blocked())
+
+    def test_second_pick_does_not_waste_time_on_blocked_youtube(self):
+        sc = [{"source": "soundcloud", "id": "2", "url": "https://soundcloud.com/x/kosandra",
+               "title": "Kosandra", "artist": "Miyagi & Andy Panda", "duration": 221, "rank": 0}]
+        downloads = {"https://soundcloud.com/x/kosandra": ({"duration": 221}, True)}
+        _, first_calls = self._run_fallback(sc, downloads)
+        self.assertEqual(first_calls[0], YT_TRACK["url"])            # 1-marta YouTube sinaladi va bloklanadi
+        _, second_calls = self._run_fallback(sc, downloads)
+        self.assertNotIn(YT_TRACK["url"], second_calls)              # 2-marta YouTube o'tkazib yuboriladi
+        self.assertEqual(second_calls, ["https://soundcloud.com/x/kosandra"])
 
     def test_audio_tags_use_artist_from_youtube_title(self):
         self.assertEqual(self.mp.audio_tags_for(YT_TRACK), ("Kosandra", "Miyagi & Andy Panda"))

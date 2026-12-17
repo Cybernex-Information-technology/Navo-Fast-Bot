@@ -75,7 +75,7 @@ def get_base_ydl_opts(
         "no_warnings": False,
         "logger": YTDLP_LOGGER,
         "concurrent_fragment_downloads": 8,
-        "socket_timeout": 25,
+        "socket_timeout": 15,
         "retries": 2,
         "no_check_certificates": True,
         "js_runtimes": {"deno": {}, "node": {}},

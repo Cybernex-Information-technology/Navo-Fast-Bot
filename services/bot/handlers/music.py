@@ -12,6 +12,7 @@ Musiqa bilan ishlash bo'limi (@SongFastBot darajasida):
 import asyncio
 import html
 import logging
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -47,6 +48,7 @@ from services.downloader.music_provider import (
     search_music_tracks,
 )
 from services.downloader.ytdlp_engine import download_audio_file
+from services.recognizer.artist_names import correct_artist_query
 from services.recognizer.search_service import (
     build_search_response,
     load_search_session,
@@ -67,7 +69,7 @@ AUDIO_CAPTION = f"🎧 {BOT_USERNAME} orqali yuklab olindi\n{THANKS}"
 
 SEARCH_POOL_SIZE = 30
 # Ovozli xabarda Shazam natijasini STT natijasidan keyin qancha kutish (soniya)
-SHAZAM_GRACE_SEC = 4.0
+SHAZAM_GRACE_SEC = 2.5
 
 
 async def animate_audio_progress(status_msg: Message, task: asyncio.Task):
@@ -184,6 +186,7 @@ async def send_track_mp3(
     # 2. Yuklab olish (failover bilan)
     status: Optional[Message] = None
     try:
+        started = time.monotonic()
         status = await message.answer("⏳ To'liq MP3 qo'shiq yuklanmoqda...")
         with temporary_directory("navo_aud_") as workdir:
             async def _job():
@@ -211,6 +214,7 @@ async def send_track_mp3(
                 )
                 return False
 
+            log.info("⏱ Qo'shiq tayyor: %.1f s (manba=%s) %s", time.monotonic() - started, meta.get("source"), title[:60])
             final_title = title or meta.get("title") or "Musiqa"
             final_artist = artist or meta.get("artist") or TEAM_NAME
 
@@ -603,7 +607,9 @@ async def on_user_media_message(message: Message, bot: Bot):
 
             spoken: Optional[str] = None
             if is_voice:
+                t0 = time.monotonic()
                 recognized, spoken = await _recognize_voice(sample_path)
+                log.info("⏱ Ovozli xabar tahlili: %.1f s (shazam=%s, matn=%r)", time.monotonic() - t0, bool(recognized), spoken)
             else:
                 recognized = await recognize_track(sample_path)
 
@@ -627,12 +633,17 @@ async def on_user_media_message(message: Message, bot: Bot):
             return
 
         if spoken:
+            query, matched_artist = correct_artist_query(spoken)
+            if matched_artist:
+                log.info("Ovozli so'rov tuzatildi: %r -> %r", spoken, query)
             await safe_edit_text(
                 status,
-                f"🎙 Siz aytdingiz: «{html.escape(spoken, quote=False)}»\n🔎 Qidirilmoqda...",
+                f"🎙 Siz aytdingiz: «{html.escape(query, quote=False)}»\n🔎 Qidirilmoqda...",
                 parse_mode="HTML",
             )
-            await show_search_results(status, message, query=spoken, header=f"🎙 {spoken}")
+            await show_search_results(
+                status, message, query=query, header=f"🎙 {query}", target_artist=matched_artist or "",
+            )
             return
 
         await safe_edit_text(

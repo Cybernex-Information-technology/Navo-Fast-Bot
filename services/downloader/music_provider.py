@@ -9,6 +9,7 @@ import html
 import json
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus
@@ -59,6 +60,39 @@ _YT_NOISE_RE = re.compile(
     r"|#\S+|\|\s*\d{4}.*$",
     re.IGNORECASE,
 )
+
+
+# ---------------------------------------------------------------------------
+# YouTube "o'chirgichi": server IP si bot-tekshiruvga tushsa, har safar YouTube'ga
+# urinib vaqt yo'qotmaslik uchun 30 daqiqa to'g'ridan-to'g'ri zaxira manbalarga o'tiladi.
+# ---------------------------------------------------------------------------
+YOUTUBE_BLOCK_SECONDS = 30 * 60
+_YT_BLOCK_MARKERS = (
+    "sign in to confirm",
+    "not a bot",
+    "requested format is not available",
+    "only images are available",
+    "http error 403",
+)
+_youtube_blocked_until = 0.0
+
+
+def youtube_download_blocked() -> bool:
+    return time.monotonic() < _youtube_blocked_until
+
+
+def note_youtube_result(error: Optional[Exception] = None) -> None:
+    """YouTube yuklash natijasini qayd etish: bloklanish xatosi — o'chirgich yonadi, muvaffaqiyat — o'chadi."""
+    global _youtube_blocked_until
+    if error is None:
+        if _youtube_blocked_until:
+            log.info("YouTube yana ishlayapti — o'chirgich o'chirildi.")
+        _youtube_blocked_until = 0.0
+        return
+    if any(m in str(error).lower() for m in _YT_BLOCK_MARKERS):
+        if not youtube_download_blocked():
+            log.warning("YouTube serverni bloklayapti — %d daqiqa zaxira manbalardan yuklanadi.", YOUTUBE_BLOCK_SECONDS // 60)
+        _youtube_blocked_until = time.monotonic() + YOUTUBE_BLOCK_SECONDS
 
 
 def _normalize_text(text: str) -> str:
@@ -325,6 +359,9 @@ def _score_track(
     # YouTube mashhurlik tartibi (eng ko'p ko'rilgan original xitlar 1-2 o'rinda keladi)
     source = track.get("source")
     rank = int(track.get("rank", 10))
+    if source == "youtube" and youtube_download_blocked():
+        # YouTube hozir yuklab bermayapti — darhol yuklanadigan manbalar ro'yxatda tepada tursin
+        score -= 30.0
     if source == "youtube":
         if rank == 0:
             score += 22.0
@@ -491,11 +528,14 @@ async def download_track_with_fallback(
     artist = track.get("artist") or ""
     duration = int(track.get("duration") or 0)
 
-    # 1-urinish: Asosiy manbadan yuklash
-    try:
-        return await _download_from_source(track, outdir, title, artist, duration)
-    except Exception as primary_err:
-        log.warning("Asosiy manbadan (%s) yuklab bo'lmadi: %s. Zaxira manbalar sinab ko'riladi...", source, primary_err)
+    # 1-urinish: Asosiy manbadan yuklash (YouTube bloklangan bo'lsa — vaqt yo'qotmasdan o'tkazib yuboriladi)
+    if source == "youtube" and youtube_download_blocked():
+        log.info("YouTube o'chirgichi yoqilgan — to'g'ridan-to'g'ri zaxira manbalarga o'tilmoqda.")
+    else:
+        try:
+            return await _download_from_source(track, outdir, title, artist, duration)
+        except Exception as primary_err:
+            log.warning("Asosiy manbadan (%s) yuklab bo'lmadi: %s. Zaxira manbalar sinab ko'riladi...", source, primary_err)
 
     # 2-urinish: Zaxira qidiruv matnini tayyorlash (eski dl_yt tugmalari uchun oEmbed bilan)
     if not title and not fallback_query and source == "youtube" and url:
@@ -517,7 +557,7 @@ async def download_track_with_fallback(
         "youtube": lambda q: _safe_youtube_search(f"{q} audio", count=5),
     }
     for alt_source in ("soundcloud", "hitmotop", "youtube"):
-        if alt_source == source:
+        if alt_source == source or (alt_source == "youtube" and youtube_download_blocked()):
             continue
         try:
             alts = await searchers[alt_source](query)
@@ -573,7 +613,14 @@ async def _download_from_source(
         path = await download_hitmotop_mp3(url, outdir)
         return path, {"title": title, "artist": artist, "duration": duration, "source": "hitmotop"}
 
-    info, path = await asyncio.to_thread(download_audio_file, url, outdir)
+    try:
+        info, path = await asyncio.to_thread(download_audio_file, url, outdir)
+    except Exception as e:
+        if source == "youtube":
+            note_youtube_result(e)
+        raise
+    if source == "youtube":
+        note_youtube_result(None)
     real_duration = int(info.get("duration") or 0)
     if 0 < real_duration < MIN_FULL_TRACK_SECONDS and (duration == 0 or duration > 90):
         raise RuntimeError(f"Faqat {real_duration} soniyalik parcha mavjud (to'liq trek emas).")

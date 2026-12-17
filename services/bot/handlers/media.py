@@ -7,6 +7,7 @@ X/Twitter, Pinterest, Threads, Reddit, Telegram ochiq postlar).
 - Ko'p foydalanuvchili barqarorlik (per-user rate limit + alohida Download/FFmpeg semaphore)
 """
 import asyncio
+import time
 import logging
 import re
 import uuid
@@ -335,9 +336,11 @@ async def process_universal_download(message: Message, raw_url: str):
                         timeout=120.0,
                     )
 
+            started = time.monotonic()
             job_task = asyncio.create_task(_download_job())
             await animate_progress(status, job_task, prefix=status_prefix)
             result = await job_task
+            log.info("⏱ %s yuklandi: %.1f s (%s)", platform_label, time.monotonic() - started, url[:80])
 
             await _send_media_result(message, result, url)
             await safe_delete_message(status)

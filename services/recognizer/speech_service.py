@@ -15,6 +15,7 @@ import threading
 from pathlib import Path
 from typing import Any, Optional
 
+from services.recognizer.artist_names import whisper_prompt
 from core.config import (
     WHISPER_CACHE_DIR,
     WHISPER_ENABLED,
@@ -23,13 +24,6 @@ from core.config import (
 )
 
 log = logging.getLogger("speech")
-
-# Qisqa so'rovlarda Whisper'ni qo'shiq/ijrochi nomlariga yo'naltiruvchi kontekst
-_INITIAL_PROMPT = (
-    "Qo'shiq yoki ijrochi nomi. Название песни или исполнителя. "
-    "Miyagi, Andy Panda, Jah Khalib, Shahzoda, Ummon, Xamdam Sobirov, Ozoda, "
-    "Konsta, Rayhon, The Weeknd, Eminem."
-)
 
 # Whisper ba'zan sukunatda "to'qib" chiqaradigan tipik iboralar
 _HALLUCINATIONS = {
@@ -125,7 +119,7 @@ def _transcribe_sync(audio_path: Path) -> Optional[str]:
         vad_filter=True,
         condition_on_previous_text=False,
         without_timestamps=True,
-        initial_prompt=_INITIAL_PROMPT,
+        initial_prompt=whisper_prompt(),
     )
     parts = []
     for seg in segments:
