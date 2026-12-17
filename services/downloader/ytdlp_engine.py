@@ -102,6 +102,14 @@ def is_youtube_url(url: str) -> bool:
     return "youtube.com" in low or "youtu.be" in low
 
 
+def is_soundcloud_url(url: str) -> bool:
+    return "soundcloud.com" in url.lower()
+
+
+# SoundCloud'dagi 30 soniyalik "preview" (Go+) formatlarini hech qachon olmaslik — faqat to'liq trek
+SOUNDCLOUD_AUDIO_FORMAT = "bestaudio[format_id!*=preview]/best[format_id!*=preview]"
+
+
 def download_video_file(
     url: str, outdir: Path
 ) -> Tuple[Dict[str, Any], Path, Optional[int], Optional[int], Optional[int]]:
@@ -189,7 +197,9 @@ def download_audio_file(url: str, outdir: Path) -> Tuple[Dict[str, Any], Path]:
 
     for clients in client_attempts:
         opts = get_base_ydl_opts(outtmpl, youtube_clients=clients)
-        opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
+        opts["format"] = (
+            SOUNDCLOUD_AUDIO_FORMAT if is_soundcloud_url(url) else "bestaudio[ext=m4a]/bestaudio/best"
+        )
         opts["postprocessors"] = [{
             "key": "FFmpegExtractAudio",
             "preferredcodec": "mp3",
@@ -246,6 +256,39 @@ def search_youtube_videos(query: str, count: int = 5) -> List[Dict[str, Any]]:
             "artist": (entry.get("uploader") or entry.get("channel") or "").strip(),
             "duration": int(entry.get("duration") or 0),
             "url": f"https://www.youtube.com/watch?v={vid_id}",
+            "rank": idx,
+        })
+    return results
+
+
+def search_soundcloud_tracks(query: str, count: int = 10) -> List[Dict[str, Any]]:
+    """
+    SoundCloud bo'yicha qo'shiq qidirish (cookie talab qilmaydi, serverlarni kam bloklaydi).
+    Natijalar: (source, id, title, artist, duration, url, rank).
+    """
+    opts = get_base_ydl_opts("%(id)s.%(ext)s")
+    opts["extract_flat"] = True
+    opts["skip_download"] = True
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        data = ydl.extract_info(f"scsearch{count}:{query}", download=False)
+
+    results: List[Dict[str, Any]] = []
+    for idx, entry in enumerate((data or {}).get("entries", [])):
+        if not entry:
+            continue
+        url = entry.get("webpage_url") or entry.get("url") or ""
+        if not url.startswith("https://"):
+            continue
+        artists = entry.get("artists") or []
+        artist = (artists[0] if artists else entry.get("uploader") or "").strip()
+        results.append({
+            "source": "soundcloud",
+            "id": str(entry.get("id") or ""),
+            "title": (entry.get("title") or "Nomsiz").strip(),
+            "artist": artist,
+            "duration": int(entry.get("duration") or 0),
+            "url": url,
             "rank": idx,
         })
     return results

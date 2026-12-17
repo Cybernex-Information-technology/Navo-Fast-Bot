@@ -188,6 +188,42 @@ async def check_youtube(url: str = TEST_YOUTUBE_URL) -> List[str]:
     return lines
 
 
+def _soundcloud_formats_sync(url: str) -> Tuple[int, int]:
+    import yt_dlp
+    from services.downloader.ytdlp_engine import get_base_ydl_opts
+
+    opts = get_base_ydl_opts("%(id)s.%(ext)s")
+    opts["logger"] = _CollectLogger()
+    opts["skip_download"] = True
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False) or {}
+    formats = info.get("formats") or []
+    full = [f for f in formats if "preview" not in str(f.get("format_id", ""))]
+    return len(full), len(formats) - len(full)
+
+
+async def check_soundcloud() -> List[str]:
+    from services.downloader.ytdlp_engine import search_soundcloud_tracks
+
+    try:
+        res = await asyncio.wait_for(asyncio.to_thread(search_soundcloud_tracks, TEST_QUERY, 5), timeout=25)
+    except Exception as e:
+        return [f"Qidiruv ❌ {type(e).__name__}: {_short(e)}"]
+    lines = [f"Qidiruv «{TEST_QUERY}»: {len(res)} ta natija"]
+    if res:
+        first = res[0]
+        lines.append(f"1-natija: {_short(first['artist'] + ' - ' + first['title'], 70)} ({first['duration']} s)")
+        try:
+            full, preview = await asyncio.wait_for(
+                asyncio.to_thread(_soundcloud_formats_sync, first["url"]), timeout=40
+            )
+            lines.append(f"Formatlar: to'liq {full} ta, preview {preview} ta — "
+                         + ("✅ yuklab olish mumkin" if full else "❌ faqat parcha"))
+        except Exception as e:
+            lines.append(f"Formatlar ❌ {_short(e, 200)}")
+    return lines
+
+
 def check_whisper() -> List[str]:
     from services.recognizer import speech_service
 
@@ -220,9 +256,10 @@ async def run_diagnostics(instagram_url: Optional[str] = None) -> str:
         ("🧩 Versiyalar", await asyncio.to_thread(check_versions)),
         ("🍪 Cookie fayli", check_cookies()),
     ]
-    hitmotop, youtube = await asyncio.gather(check_hitmotop(), check_youtube())
+    hitmotop, youtube, soundcloud = await asyncio.gather(check_hitmotop(), check_youtube(), check_soundcloud())
     sections.append(("🎵 Hitmotop", hitmotop))
     sections.append(("▶️ YouTube", youtube))
+    sections.append(("☁️ SoundCloud", soundcloud))
     sections.append(("🎙 Whisper", check_whisper()))
     if instagram_url:
         sections.append(("📸 Instagram", await check_instagram(instagram_url)))

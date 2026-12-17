@@ -188,9 +188,7 @@ async def send_track_mp3(
         with temporary_directory("navo_aud_") as workdir:
             async def _job():
                 async with AUDIO_SEMAPHORE:
-                    return await download_track_with_fallback(
-                        track, workdir, fallback_query=f"{artist} {title}".strip()
-                    )
+                    return await download_track_with_fallback(track, workdir)
 
             task = asyncio.create_task(_job())
             await animate_audio_progress(status, task)

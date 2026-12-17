@@ -15,7 +15,11 @@ from urllib.parse import quote_plus
 
 from core.config import MAX_AUDIO_MINUTES, MAX_BYTES
 from services.downloader.http_safe import safe_download_to_path, safe_http_get
-from services.downloader.ytdlp_engine import download_audio_file, search_youtube_videos
+from services.downloader.ytdlp_engine import (
+    download_audio_file,
+    search_soundcloud_tracks,
+    search_youtube_videos,
+)
 
 log = logging.getLogger("music_provider")
 
@@ -79,6 +83,9 @@ def clean_fallback_query(title: str, artist: str = "") -> str:
     clean_t = _YT_NOISE_RE.sub(" ", title or "")
     clean_t = re.sub(r"\s+", " ", clean_t).strip(" -—–|")
     clean_a = (artist or "").strip()
+    # Sarlavhada "Ijrochi - Qo'shiq" bo'lsa, YouTube kanal nomini (masalan "Hajime") qo'shmaymiz
+    if re.search(r"\s[-–—]\s", clean_t):
+        return clean_t
     if clean_a and clean_a.lower() not in clean_t.lower():
         # YouTube kanal nomi ko'pincha 'VEVO', 'Official', 'Music' qo'shimchali bo'ladi
         clean_a = re.sub(r"\b(official|vevo|music|records|media|tv|channel|topic)\b", "", clean_a, flags=re.IGNORECASE).strip(" -")
@@ -312,6 +319,11 @@ def _score_track(
             score += 8.0
         if any(tag in low_name for tag in ("official", "videoklip", "premyera", "vevo")):
             score += 6.0
+    elif source == "soundcloud":
+        # Serverdan bloklanmasdan yuklanadigan manba — teng bahoda ustunlik
+        score += 5.0
+        if rank == 0:
+            score += 4.0
     elif source == "hitmotop":
         # Hitmotop studiya MP3 teng bahoda yutishi uchun muvozanatli bonus
         score += 6.0 if track.get("is_hq") else 3.0
@@ -335,6 +347,23 @@ async def _safe_youtube_search(query: str, count: int = 6) -> List[Dict[str, Any
         return []
 
 
+async def _safe_soundcloud_search(query: str, count: int = 10) -> List[Dict[str, Any]]:
+    try:
+        res = await asyncio.wait_for(
+            asyncio.to_thread(search_soundcloud_tracks, query, count),
+            timeout=15.0,
+        )
+        for item in res:
+            item["display_title"] = (
+                item["title"] if re.search(r"\s[-–—]\s", item["title"]) or not item.get("artist")
+                else f"{item['artist']} - {item['title']}"
+            )
+        return res
+    except Exception as e:
+        log.warning("SoundCloud qidiruvda xatolik (%s): %s", query, e)
+        return []
+
+
 async def search_music_tracks(
     query: str,
     limit: int = 30,
@@ -346,12 +375,13 @@ async def search_music_tracks(
     Hitmotop va YouTube dan parallel qidirib, original qo'shiqlarni yuqoriga chiqaradi.
     limit — sahifalash uchun umumiy natijalar soni (har sahifada 10 tadan ko'rsatiladi).
     """
-    hm_res, yt_res = await asyncio.gather(
+    hm_res, yt_res, sc_res = await asyncio.gather(
         search_hitmotop(query, limit=20),
         _safe_youtube_search(query, count=15),
+        _safe_soundcloud_search(query, count=10),
     )
 
-    combined = list(hm_res) + list(yt_res)
+    combined = list(hm_res) + list(yt_res) + list(sc_res)
     if not combined:
         return []
 
@@ -448,19 +478,9 @@ async def download_track_with_fallback(
 
     # 1-urinish: Asosiy manbadan yuklash
     try:
-        if source == "hitmotop":
-            path = await download_hitmotop_mp3(url, outdir)
-            return path, {"title": title, "artist": artist, "duration": duration, "source": "hitmotop"}
-        else:
-            info, path = await asyncio.to_thread(download_audio_file, url, outdir)
-            return path, {
-                "title": title or info.get("track") or info.get("title") or "Musiqa",
-                "artist": artist or info.get("artist") or info.get("uploader") or "",
-                "duration": int(info.get("duration") or duration or 0),
-                "source": "youtube",
-            }
+        return await _download_from_source(track, outdir, title, artist, duration)
     except Exception as primary_err:
-        log.warning("Asosiy manbadan (%s) yuklab bo'lmadi: %s. Zaxira manba sinab ko'riladi...", source, primary_err)
+        log.warning("Asosiy manbadan (%s) yuklab bo'lmadi: %s. Zaxira manbalar sinab ko'riladi...", source, primary_err)
 
     # 2-urinish: Zaxira qidiruv matnini tayyorlash (eski dl_yt tugmalari uchun oEmbed bilan)
     if not title and not fallback_query and source == "youtube" and url:
@@ -474,33 +494,77 @@ async def download_track_with_fallback(
     if not query:
         raise RuntimeError("Zaxira qidiruv uchun qo'shiq nomi aniqlanmadi.")
 
-    if source == "youtube":
-        hm_alts = await search_hitmotop(query, limit=5)
-        if hm_alts:
-            hm_alts.sort(key=lambda tr: _score_track(tr, query), reverse=True)
-        for alt in hm_alts[:3]:
+    # 3. Boshqa manbalardan xuddi shu qo'shiqni topish: SoundCloud → Hitmotop → YouTube
+    #    (nomzod qo'shiq nomiga yetarli darajada mos bo'lishi shart — boshqa qo'shiq kelib qolmasin)
+    searchers = {
+        "soundcloud": lambda q: _safe_soundcloud_search(q, count=6),
+        "hitmotop": lambda q: search_hitmotop(q, limit=6),
+        "youtube": lambda q: _safe_youtube_search(f"{q} audio", count=5),
+    }
+    for alt_source in ("soundcloud", "hitmotop", "youtube"):
+        if alt_source == source:
+            continue
+        try:
+            alts = await searchers[alt_source](query)
+        except Exception as e:
+            log.warning("Zaxira qidiruv (%s) xato: %s", alt_source, e)
+            continue
+        scored = sorted(
+            ((_score_track(a, query), a) for a in alts),
+            key=lambda pair: pair[0],
+            reverse=True,
+        )
+        for score, alt in scored[:3]:
+            if score < FALLBACK_MIN_SCORE:
+                break
+            alt_dir = outdir / f"alt_{alt_source}_{alt.get('id') or abs(hash(alt.get('url', '')))}"
+            alt_dir.mkdir(parents=True, exist_ok=True)
             try:
-                path = await download_hitmotop_mp3(alt["url"], outdir)
-                return path, {
-                    "title": alt["title"] or title,
-                    "artist": alt["artist"] or artist,
-                    "duration": alt["duration"] or duration,
-                    "source": "hitmotop",
-                }
+                path, meta = await _download_from_source(
+                    alt,
+                    alt_dir,
+                    alt.get("title") or title,
+                    alt.get("artist") or artist,
+                    int(alt.get("duration") or duration or 0),
+                )
+                log.info("Zaxira manbadan yuklandi (%s, ball=%.0f): %s", alt_source, score, alt.get("title"))
+                # Foydalanuvchi tanlagan nom va ijrochi saqlanadi
+                meta["title"] = title or meta["title"]
+                meta["artist"] = artist if artist and source != "youtube" else meta["artist"]
+                return path, meta
             except Exception as e:
-                log.warning("Zaxira Hitmotop urinishi xato: %s", e)
-    else:
-        yt_alts = await _safe_youtube_search(f"{query} audio", count=4)
-        for alt in yt_alts[:3]:
-            try:
-                info, path = await asyncio.to_thread(download_audio_file, alt["url"], outdir)
-                return path, {
-                    "title": title or info.get("track") or info.get("title") or "Musiqa",
-                    "artist": artist or info.get("artist") or info.get("uploader") or "",
-                    "duration": int(info.get("duration") or duration or 0),
-                    "source": "youtube",
-                }
-            except Exception as e:
-                log.warning("Zaxira YouTube urinishi xato: %s", e)
+                log.warning("Zaxira %s urinishi xato: %s", alt_source, e)
 
     raise RuntimeError("Qo'shiqni barcha manbalardan ham yuklab bo'lmadi.")
+
+
+# Zaxira nomzod qabul qilinishi uchun minimal moslik bali (nom so'zlari + davomiylik)
+FALLBACK_MIN_SCORE = 45.0
+# To'liq qo'shiq o'rniga qisqa parcha (preview) kelib qolmasligi uchun
+MIN_FULL_TRACK_SECONDS = 45
+
+
+async def _download_from_source(
+    track: Dict[str, Any],
+    outdir: Path,
+    title: str,
+    artist: str,
+    duration: int,
+) -> Tuple[Path, Dict[str, Any]]:
+    """Bitta manbadan (hitmotop / soundcloud / youtube) to'liq qo'shiqni yuklash."""
+    source = track.get("source", "youtube")
+    url = track.get("url", "")
+    if source == "hitmotop":
+        path = await download_hitmotop_mp3(url, outdir)
+        return path, {"title": title, "artist": artist, "duration": duration, "source": "hitmotop"}
+
+    info, path = await asyncio.to_thread(download_audio_file, url, outdir)
+    real_duration = int(info.get("duration") or 0)
+    if 0 < real_duration < MIN_FULL_TRACK_SECONDS and (duration == 0 or duration > 90):
+        raise RuntimeError(f"Faqat {real_duration} soniyalik parcha mavjud (to'liq trek emas).")
+    return path, {
+        "title": title or info.get("track") or info.get("title") or "Musiqa",
+        "artist": artist or info.get("artist") or info.get("uploader") or "",
+        "duration": real_duration or duration or 0,
+        "source": source,
+    }
