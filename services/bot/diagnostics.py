@@ -256,6 +256,18 @@ async def check_whisper() -> List[str]:
 
 
 async def check_instagram(url: str) -> List[str]:
+    lines = await _check_instagram_gdl(url)
+    try:
+        from services.downloader.adapters.instagram_embed import fetch_embed_items
+        items = await asyncio.wait_for(fetch_embed_items(url), timeout=30)
+        kinds = ", ".join(f"{k}: {sum(1 for i in items if i['kind'] == k)}" for k in ("photo", "video"))
+        lines.append(f"Embed (cookie'siz): {len(items)} ta media ({kinds})")
+    except Exception as e:
+        lines.append(f"Embed ❌ {type(e).__name__}: {_short(e, 160)}")
+    return lines
+
+
+async def _check_instagram_gdl(url: str) -> List[str]:
     from services.downloader.adapters.instagram_gdl import _run_gdl, parse_gdl_output
 
     try:

@@ -5,6 +5,7 @@ Instagram adapteri:
 - Stories va Highlights — gallery-dl + cookie (Instagram ularni faqat tizimga kirgan holda beradi)
 - Zaxira: ochiq postning OpenGraph rasmi
 """
+import asyncio
 import logging
 from pathlib import Path
 
@@ -15,11 +16,13 @@ from services.downloader.adapters.base import (
     guess_image_ext,
     is_private_or_auth_error,
 )
+from services.downloader.adapters.instagram_embed import fetch_embed_items
 from services.downloader.adapters.instagram_gdl import (
     GalleryDLError,
     fetch_instagram_media,
     has_instagram_cookies,
 )
+from services.downloader.media_probe import probe_video_dimensions
 from services.downloader.models import (
     ContentHint,
     DetectedLink,
@@ -33,9 +36,9 @@ from services.downloader.models import (
 log = logging.getLogger("adapters.instagram")
 
 NEEDS_LOGIN_MESSAGE = (
-    "🔒 Bu Instagram kontenti faqat tizimga kirgan holda ochiladi "
-    "(yopiq profil, story yoki highlight).\n"
-    "Bot faqat ochiq profillardagi kontentni yuklab beradi."
+    "😕 Instagram bu postni hozir bermadi.\n"
+    "Bu yopiq profil yoki Instagram'ning vaqtinchalik cheklovi bo'lishi mumkin.\n"
+    "Ochiq post bo'lsa, birozdan keyin qayta yuborib ko'ring."
 )
 STORIES_DISABLED_MESSAGE = (
     "ℹ️ Instagram Stories va Highlights yuklash hozircha sozlanmagan.\n"
@@ -106,7 +109,15 @@ class InstagramAdapter(BaseMediaAdapter):
         except Exception as e:
             log.warning("Instagram gallery-dl kutilmagan xato: %s", e)
 
-        # 4. Zaxira: ochiq postning OpenGraph rasmi
+        # 4. Cookie'siz zaxira: ochiq "embed" sahifasidagi rasmlar va karusel elementlari
+        try:
+            items = await self._download_embed(link, workdir)
+            if items:
+                return _result_from_items(link, items)
+        except Exception as e:
+            log.info("Instagram embed urinishi natija bermadi: %s", e)
+
+        # 5. Zaxira: ochiq postning OpenGraph rasmi
         if link.content_hint in (ContentHint.POST, ContentHint.PHOTO, ContentHint.UNKNOWN):
             meta = await fetch_public_og_meta(link.normalized_url)
             og_images = [
@@ -128,3 +139,29 @@ class InstagramAdapter(BaseMediaAdapter):
         if is_private_or_auth_error(ytdlp_err) or gdl_auth_required:
             raise UnsupportedContentError(NEEDS_LOGIN_MESSAGE, reason="instagram_private_or_login")
         raise ytdlp_err
+
+    async def _download_embed(self, link: DetectedLink, workdir: Path):
+        """Embed sahifasidan topilgan rasm/videolarni yuklab olish (20 tagacha)."""
+        found = (await fetch_embed_items(link.normalized_url))[:20]
+        if not found:
+            return []
+        embed_dir = workdir / "ig_embed"
+        embed_dir.mkdir(exist_ok=True)
+        sem = asyncio.Semaphore(4)
+
+        async def _one(idx: int, it):
+            is_video = it["kind"] == "video"
+            dest = embed_dir / f"{idx:03d}{'.mp4' if is_video else guess_image_ext(it['url'])}"
+            async with sem:
+                try:
+                    await download_http_file(it["url"], dest, expected_prefix="video" if is_video else "image")
+                except Exception as e:
+                    log.warning("Instagram embed fayli yuklanmadi (%d): %s", idx, e)
+                    return None
+            if is_video:
+                w, h, d = await asyncio.to_thread(probe_video_dimensions, dest)
+                return MediaItem(kind=MediaKind.VIDEO, path=dest, width=w, height=h, duration=d)
+            return MediaItem(kind=MediaKind.PHOTO, path=dest)
+
+        results = await asyncio.gather(*(_one(i, it) for i, it in enumerate(found, 1)))
+        return [r for r in results if r is not None]

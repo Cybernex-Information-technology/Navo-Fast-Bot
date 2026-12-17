@@ -391,8 +391,12 @@ class TestInstagramAdapterRoutes(unittest.TestCase):
         async def no_og(url, headers=None):
             return {}
 
+        async def no_embed(url):
+            return []
+
         with mock.patch.object(self.adapter, "_download_video_ytdlp", ytdlp_fail), \
              mock.patch.object(self.ig, "fetch_instagram_media", gdl_fail), \
+             mock.patch.object(self.ig, "fetch_embed_items", no_embed), \
              mock.patch.object(self.ig, "fetch_public_og_meta", no_og):
             with self.assertRaises(UnsupportedContentError) as ctx:
                 run(self.adapter.download(_link(ContentHint.POST), self.workdir))
