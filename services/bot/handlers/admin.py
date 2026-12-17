@@ -3,8 +3,11 @@ Admin panel va statistika buyruqlari (/admin, /stat, /broadcast).
 Bot egasiga botni to'liq nazorat qilish imkoniyatini beradi.
 """
 import asyncio
+import io
 import logging
-from aiogram import Bot, Router
+from pathlib import Path
+
+from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.types import Message
 from core.config import ADMIN_IDS
@@ -164,3 +167,82 @@ async def cmd_logs(message: Message):
         await message.answer("📭 Hozircha log yozuvlari yo'q.")
         return
     await _send_long(message, "\n".join(lines), "logs.txt")
+
+
+# ---------------------------------------------------------------------------
+# Cookie faylini Telegram orqali yangilash (serverga kirmasdan)
+# ---------------------------------------------------------------------------
+
+COOKIES_HELP = (
+    "🍪 <b>Cookie yangilash</b>\n\n"
+    "1. Brauzerning <b>inkognito</b> oynasida QO'SHIMCHA YouTube va/yoki Instagram akkauntga kiring.\n"
+    "2. «Get cookies.txt LOCALLY» kengaytmasi bilan <b>Export</b> qiling (Netscape formatida).\n"
+    "3. Faylni shu botga <b>hujjat</b> sifatida yuboring va izohiga <code>/cookies</code> deb yozing.\n"
+    "4. Inkognito oynani yoping (akkauntdan chiqmang!).\n\n"
+    "ℹ️ Faqat Instagram cookie'si yuborilsa — YouTube cookie'lari saqlanib qoladi (va aksincha).\n"
+    "🔐 Bot faylni saqlagach, xabaringizni chatdan o'chiradi."
+)
+
+
+@router.message(Command("cookies"))
+async def cmd_cookies_help(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("🔒 Bu buyruq faqat bot adminlari uchun.")
+        return
+    await message.answer(COOKIES_HELP, parse_mode="HTML")
+
+
+@router.message(F.document & F.caption.startswith("/cookies"))
+async def cmd_cookies_upload(message: Message, bot: Bot):
+    """Admin cookies.txt faylini «/cookies» izohi bilan yuborganda — tekshirib, serverdagi faylga saqlash."""
+    if not is_admin(message.from_user.id):
+        await message.answer("🔒 Bu buyruq faqat bot adminlari uchun.")
+        return
+
+    from core.config import COOKIES_PATH
+    from core.cookies import MAX_COOKIE_FILE_BYTES, login_flags, merge_cookies, parse_cookie_lines, summarize, write_cookie_file
+
+    doc = message.document
+    if doc.file_size and doc.file_size > MAX_COOKIE_FILE_BYTES:
+        await message.answer("😕 Fayl juda katta (512 KB dan oshmasligi kerak).")
+        return
+
+    try:
+        buf = io.BytesIO()
+        await bot.download(doc, destination=buf)
+        new_text = buf.getvalue().decode("utf-8", errors="ignore")
+        try:
+            existing = Path(COOKIES_PATH).read_text(encoding="utf-8", errors="ignore")
+        except FileNotFoundError:
+            existing = ""
+        merged, sites = merge_cookies(existing, new_text)
+        write_cookie_file(COOKIES_PATH, merged)
+    except ValueError as ve:
+        await message.answer(f"😕 {ve}\nNetscape formatidagi cookies.txt yuboring.")
+        return
+    except Exception as e:
+        log.exception("Cookie yangilashda xato: %s", e)
+        await message.answer("⚠️ Cookie faylini saqlab bo'lmadi. /logs xato orqali sababini ko'ring.")
+        return
+    finally:
+        # Maxfiy fayl chatda qolmasin
+        try:
+            await message.delete()
+        except Exception:
+            pass
+
+    all_lines = parse_cookie_lines(merged)
+    yt_ok, ig_ok = login_flags(all_lines)
+    stats = summarize(all_lines)
+    site_lines = "\n".join(
+        f"• {site}: {info['count']} ta" for site, info in sorted(stats.items())
+    )
+    log.info("Cookie fayli admin tomonidan yangilandi: saytlar=%s", ",".join(sites))
+    await message.answer(
+        "✅ <b>Cookie yangilandi</b> (qayta ishga tushirish shart emas)\n\n"
+        f"Yangilangan saytlar: {', '.join(sites)}\n{site_lines}\n\n"
+        f"▶️ YouTube akkaunt: {'✅' if yt_ok else '❌'}\n"
+        f"📸 Instagram akkaunt (sessionid): {'✅' if ig_ok else '❌'}\n\n"
+        "Tekshirish: /diag",
+        parse_mode="HTML",
+    )

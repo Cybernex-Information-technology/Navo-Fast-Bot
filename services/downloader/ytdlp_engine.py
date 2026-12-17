@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import yt_dlp
-from core.config import COOKIES_FILE, MAX_BYTES, YTDLP_PROXY
+from core.config import MAX_BYTES, YTDLP_PROXY, active_cookies_file
 from services.downloader.media_probe import (
     compress_video_to_size,
     probe_video_dimensions,
@@ -91,8 +91,9 @@ def get_base_ydl_opts(
         opts["extractor_args"] = {"youtube": {"player_client": youtube_clients}}
     if YTDLP_PROXY:
         opts["proxy"] = YTDLP_PROXY
-    if COOKIES_FILE and os.path.isfile(COOKIES_FILE):
-        opts["cookiefile"] = COOKIES_FILE
+    cookies = active_cookies_file()
+    if cookies:
+        opts["cookiefile"] = cookies
     return opts
 
 

@@ -235,15 +235,15 @@ class TestGalleryDLParsing(unittest.TestCase):
         self.assertEqual(self.g.filter_story_item(files, "https://www.instagram.com/p/abc/"), files)
 
     def test_command_uses_cookies_and_never_rewrites_them(self):
-        with tempfile.NamedTemporaryFile(suffix=".txt") as tmp:
-            with mock.patch.object(self.g, "COOKIES_FILE", tmp.name):
-                cmd = self.g.build_gdl_command("https://www.instagram.com/p/abc/", 20)
-                self.assertIn("--cookies", cmd)
-                self.assertIn(tmp.name, cmd)
+        with mock.patch.object(self.g, "active_cookies_file", lambda: "/app/cookies.txt"):
+            cmd = self.g.build_gdl_command("https://www.instagram.com/p/abc/", 20)
+            self.assertIn("--cookies", cmd)
+            self.assertIn("/app/cookies.txt", cmd)
+            self.assertTrue(self.g.has_instagram_cookies())
         self.assertIn("cookies-update=false", cmd)
         self.assertIn("-j", cmd)
         self.assertEqual(cmd[cmd.index("--range") + 1], "1-20")
-        with mock.patch.object(self.g, "COOKIES_FILE", None):
+        with mock.patch.object(self.g, "active_cookies_file", lambda: None):
             self.assertNotIn("--cookies", self.g.build_gdl_command("https://www.instagram.com/p/abc/", 5))
 
     def test_fetch_downloads_all_items(self):
@@ -270,7 +270,8 @@ class TestGalleryDLParsing(unittest.TestCase):
         async def fake_run(url, max_items, timeout):
             return json.dumps([[-1, {"error": "AuthRequired", "message": "login required"}]])
 
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(self.g, "_run_gdl", fake_run):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(self.g, "_run_gdl", fake_run), \
+             mock.patch.object(self.g, "active_cookies_file", lambda: None):
             with self.assertRaises(self.g.GalleryDLError) as ctx:
                 run(self.g.fetch_instagram_media("https://www.instagram.com/stories/x/1/", Path(d)))
             self.assertTrue(ctx.exception.auth_required)
@@ -400,6 +401,62 @@ class TestAdminLogBuffer(unittest.TestCase):
         self.assertIn("katta xato", lines[-1])
         self.assertFalse(any("Update is handled" in ln for ln in lines))
         self.assertEqual(len(buf.tail(10, min_level=logging.WARNING)), 1)
+
+
+YT_EXPORT = (
+    "# Netscape HTTP Cookie File\n"
+    ".youtube.com\tTRUE\t/\tTRUE\t1829205129\tLOGIN_INFO\tAFx\n"
+    ".youtube.com\tTRUE\t/\tTRUE\t1829205129\tSID\tg.a1\n"
+    "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1829205129\tHSID\tAj\n"
+    "bad line without tabs\n"
+)
+IG_EXPORT = (
+    "# Netscape HTTP Cookie File\r\n"
+    ".instagram.com\tTRUE\t/\tTRUE\t1829205129\tsessionid\t123%3Aabc\r\n"
+    ".instagram.com\tTRUE\t/\tTRUE\t1829205129\tcsrftoken\txyz\r\n"
+)
+
+
+class TestCookieMerge(unittest.TestCase):
+    def test_parse_skips_comments_and_garbage_but_keeps_httponly(self):
+        from core.cookies import parse_cookie_lines
+        lines = parse_cookie_lines(YT_EXPORT)
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(any(l.startswith("#HttpOnly_") for l in lines))
+
+    def test_instagram_upload_keeps_youtube_and_replaces_old_instagram(self):
+        from core.cookies import login_flags, merge_cookies, parse_cookie_lines
+        old = YT_EXPORT + ".instagram.com\tTRUE\t/\tTRUE\t1700000000\tig_did\told\n"
+        merged, sites = merge_cookies(old, IG_EXPORT)
+        self.assertEqual(sites, ["instagram.com"])
+        lines = parse_cookie_lines(merged)
+        self.assertEqual(len(lines), 5)          # 3 YouTube + 2 yangi Instagram
+        self.assertNotIn("ig_did", merged)       # eski Instagram cookie almashtirildi
+        self.assertEqual(login_flags(lines), (True, True))
+        self.assertTrue(merged.startswith("# Netscape HTTP Cookie File"))
+        self.assertNotIn("\r", merged)
+
+    def test_youtube_upload_replaces_only_youtube(self):
+        from core.cookies import merge_cookies
+        merged, sites = merge_cookies(IG_EXPORT, YT_EXPORT)
+        self.assertEqual(sites, ["youtube.com"])
+        self.assertIn("sessionid", merged)
+        self.assertIn("LOGIN_INFO", merged)
+
+    def test_invalid_file_rejected(self):
+        from core.cookies import merge_cookies
+        with self.assertRaises(ValueError):
+            merge_cookies(YT_EXPORT, "salom, bu cookie emas")
+
+    def test_write_in_place(self):
+        from core.cookies import write_cookie_file
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cookies.txt"
+            path.write_text("eski")
+            inode = path.stat().st_ino
+            write_cookie_file(str(path), "yangi")
+            self.assertEqual(path.read_text(), "yangi")
+            self.assertEqual(path.stat().st_ino, inode)  # bind-mount uchun fayl almashtirilmaydi
 
 
 if __name__ == "__main__":

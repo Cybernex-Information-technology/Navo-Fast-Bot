@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.config import (
-    COOKIES_FILE,
     WHISPER_ENABLED,
     WHISPER_MODEL,
     YTDLP_PROXY,
@@ -89,28 +88,25 @@ def check_system() -> List[str]:
 
 
 def check_cookies() -> List[str]:
-    if not COOKIES_FILE:
-        env_val = os.getenv("COOKIES_FILE", "").strip()
-        if env_val:
-            return [f"COOKIES_FILE={env_val} — ❌ fayl topilmadi"]
-        return ["COOKIES_FILE: ❌ .env da yozilmagan"]
-    path = Path(COOKIES_FILE)
-    try:
-        text = path.read_text(encoding="utf-8", errors="ignore")
-    except Exception as e:
-        return [f"{COOKIES_FILE}: ❌ o'qib bo'lmadi ({_short(e, 60)})"]
+    from core.config import COOKIES_PATH, active_cookies_file
+    from core.cookies import login_flags, parse_cookie_lines, summarize
 
-    rows = [ln.split("\t") for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
-    yt = [r for r in rows if r and "youtube.com" in r[0]]
-    ig = [r for r in rows if r and "instagram.com" in r[0]]
-    yt_names = {r[5] for r in yt if len(r) > 5}
-    ig_names = {r[5] for r in ig if len(r) > 5}
-    yt_login = bool(yt_names & {"SID", "__Secure-1PSID", "__Secure-3PSID", "LOGIN_INFO"})
-    ig_login = "sessionid" in ig_names
+    path = active_cookies_file()
+    if not path:
+        return [f"{COOKIES_PATH}: ❌ fayl yo'q yoki bo'sh — botga cookies.txt ni «/cookies» izohi bilan yuboring"]
+    try:
+        lines = parse_cookie_lines(Path(path).read_text(encoding="utf-8", errors="ignore"))
+    except Exception as e:
+        return [f"{path}: ❌ o'qib bo'lmadi ({_short(e, 60)})"]
+
+    stats = summarize(lines)
+    yt_ok, ig_ok = login_flags(lines)
+    yt_count = sum(int(stats.get(s, {}).get("count", 0)) for s in ("youtube.com", "google.com"))
+    ig_count = int(stats.get("instagram.com", {}).get("count", 0))
     return [
-        f"Fayl: {COOKIES_FILE} ({path.stat().st_size} bayt)",
-        f"YouTube cookie: {len(yt)} ta — kirgan akkaunt: {'✅' if yt_login else '❌'}",
-        f"Instagram cookie: {len(ig)} ta — kirgan akkaunt (sessionid): {'✅' if ig_login else '❌'}",
+        f"Fayl: {path} ({Path(path).stat().st_size} bayt, {len(lines)} ta cookie)",
+        f"YouTube/Google cookie: {yt_count} ta — kirgan akkaunt: {'✅' if yt_ok else '❌'}",
+        f"Instagram cookie: {ig_count} ta — kirgan akkaunt (sessionid): {'✅' if ig_ok else '❌'}",
         f"Proksi: {'bor' if YTDLP_PROXY else 'yo‘q'}",
     ]
 

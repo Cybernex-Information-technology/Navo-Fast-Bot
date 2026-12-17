@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from core.config import COOKIES_FILE, INSTAGRAM_MAX_ITEMS, YTDLP_PROXY
+from core.config import INSTAGRAM_MAX_ITEMS, YTDLP_PROXY, active_cookies_file
 from services.downloader.adapters.base import download_http_file
 from services.downloader.media_probe import probe_video_dimensions
 from services.downloader.models import MediaItem, MediaKind
@@ -40,7 +40,7 @@ class GalleryDLError(RuntimeError):
 
 
 def has_instagram_cookies() -> bool:
-    return bool(COOKIES_FILE and os.path.isfile(COOKIES_FILE))
+    return bool(active_cookies_file())
 
 
 def build_gdl_command(url: str, max_items: int) -> List[str]:
@@ -53,8 +53,9 @@ def build_gdl_command(url: str, max_items: int) -> List[str]:
         # DASH bo'lsa gallery-dl "ytdl:" ichki manzilini qaytaradi, biz uni ishlata olmaymiz
         "-o", "extractor.instagram.videos=merged",
     ]
-    if has_instagram_cookies():
-        cmd += ["--cookies", str(COOKIES_FILE)]
+    cookies = active_cookies_file()
+    if cookies:
+        cmd += ["--cookies", cookies]
     if YTDLP_PROXY:
         cmd += ["--proxy", YTDLP_PROXY]
     cmd.append(url)
