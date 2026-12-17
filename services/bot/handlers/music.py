@@ -41,6 +41,7 @@ from services.bot.utils import (
 )
 from services.downloader.cleaner import temporary_directory
 from services.downloader.music_provider import (
+    audio_tags_for,
     download_track_with_fallback,
     make_track_cache_key,
     search_music_tracks,
@@ -151,8 +152,7 @@ async def send_track_mp3(
     Asosiy manba xato bersa, avtomatik zaxira manbadan yuklaydi.
     """
     url = track.get("url", "")
-    title = track.get("title") or ""
-    artist = track.get("artist") or ""
+    title, artist = audio_tags_for(track)
     cache_url = cache_key_url or url
     keyboard = make_promo_keyboard()
 

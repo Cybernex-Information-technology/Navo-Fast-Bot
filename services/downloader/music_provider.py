@@ -94,6 +94,21 @@ def clean_fallback_query(title: str, artist: str = "") -> str:
     return clean_t or (artist or "").strip()
 
 
+def audio_tags_for(track: Dict[str, Any]) -> Tuple[str, str]:
+    """
+    Telegram audio uchun (nom, ijrochi). YouTube'da "artist" — bu kanal nomi (masalan "Hajime"),
+    shuning uchun "Ijrochi - Qo'shiq (Official Audio)" sarlavhasidan to'g'ri ajratib olinadi.
+    """
+    title = (track.get("title") or "").strip()
+    artist = (track.get("artist") or "").strip()
+    if track.get("source") == "youtube":
+        m = re.match(r"^(.+?)\s[-–—]\s(.+)$", title)
+        if m:
+            clean_title = re.sub(r"\s+", " ", _YT_NOISE_RE.sub(" ", m.group(2))).strip(" -—–|")
+            return clean_title or m.group(2).strip(), m.group(1).strip()
+    return title, artist
+
+
 def make_track_cache_key(title: str, artist: str = "") -> str:
     """Bir xil qo'shiq turli URL orqali so'ralganda ham keshdan topish uchun kalit."""
     norm = _dedup_key(f"{artist} {title}")

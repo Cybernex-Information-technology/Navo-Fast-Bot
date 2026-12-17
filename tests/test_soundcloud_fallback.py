@@ -34,6 +34,17 @@ class TestSoundCloudFallback(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_audio_tags_use_artist_from_youtube_title(self):
+        self.assertEqual(self.mp.audio_tags_for(YT_TRACK), ("Kosandra", "Miyagi & Andy Panda"))
+        self.assertEqual(
+            self.mp.audio_tags_for({"source": "soundcloud", "title": "Kosandra", "artist": "Miyagi"}),
+            ("Kosandra", "Miyagi"),
+        )
+        self.assertEqual(
+            self.mp.audio_tags_for({"source": "youtube", "title": "Kosandra", "artist": "Miyagi"}),
+            ("Kosandra", "Miyagi"),
+        )
+
     def test_clean_query_ignores_youtube_channel(self):
         self.assertEqual(
             self.mp.clean_fallback_query(YT_TRACK["title"], YT_TRACK["artist"]),
