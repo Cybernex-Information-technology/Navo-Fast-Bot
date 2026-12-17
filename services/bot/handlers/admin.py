@@ -100,3 +100,67 @@ async def cmd_broadcast(message: Message, bot: Bot):
         f"❌ Yetib bormadi (bloklaganlar): <b>{failed_count}</b> ta",
         parse_mode="HTML"
     )
+
+
+# ---------------------------------------------------------------------------
+# Server diagnostikasi va loglar (faqat adminlar uchun)
+# ---------------------------------------------------------------------------
+
+def _as_text_file(text: str, filename: str):
+    from aiogram.types import BufferedInputFile
+    return BufferedInputFile(text.encode("utf-8"), filename=filename)
+
+
+async def _send_long(message: Message, text: str, filename: str) -> None:
+    """Qisqa bo'lsa xabar, uzun bo'lsa .txt fayl sifatida yuborish."""
+    import html as _html
+    if len(text) <= 3800:
+        await message.answer(f"<pre>{_html.escape(text)}</pre>", parse_mode="HTML")
+    else:
+        await message.answer_document(_as_text_file(text, filename), caption="📄 To'liq natija faylda")
+
+
+@router.message(Command("diag"))
+async def cmd_diag(message: Message):
+    """/diag [instagram_havola] — server ichidan yt-dlp, cookie, Hitmotop, YouTube, Whisper tekshiruvi."""
+    if not is_admin(message.from_user.id):
+        await message.answer("🔒 Bu buyruq faqat bot adminlari uchun.")
+        return
+
+    from services.bot.diagnostics import run_diagnostics
+
+    parts = (message.text or "").split(maxsplit=1)
+    ig_url = parts[1].strip() if len(parts) > 1 and "instagram.com" in parts[1] else None
+    status = await message.answer("🩺 Tekshirilmoqda (30-60 soniya)...")
+    try:
+        report = await asyncio.wait_for(run_diagnostics(ig_url), timeout=150)
+    except asyncio.TimeoutError:
+        report = "⏱ Tekshiruv 150 soniyada tugamadi."
+    except Exception as e:
+        log.exception("Diagnostika xatosi: %s", e)
+        report = f"⚠️ Diagnostika xatosi: {type(e).__name__}: {e}"
+    try:
+        await status.delete()
+    except Exception:
+        pass
+    await _send_long(message, report, "diag.txt")
+
+
+@router.message(Command("logs"))
+async def cmd_logs(message: Message):
+    """/logs [soni] [xato] — oxirgi log yozuvlari; 'xato' qo'shilsa faqat WARNING/ERROR."""
+    if not is_admin(message.from_user.id):
+        await message.answer("🔒 Bu buyruq faqat bot adminlari uchun.")
+        return
+
+    from core.logbuffer import LOG_BUFFER
+
+    args = (message.text or "").split()[1:]
+    count = next((int(a) for a in args if a.isdigit()), 40)
+    count = max(1, min(count, 400))
+    only_errors = any(a.lower() in ("xato", "error", "errors", "warn") for a in args)
+    lines = LOG_BUFFER.tail(count, min_level=logging.WARNING if only_errors else logging.INFO)
+    if not lines:
+        await message.answer("📭 Hozircha log yozuvlari yo'q.")
+        return
+    await _send_long(message, "\n".join(lines), "logs.txt")

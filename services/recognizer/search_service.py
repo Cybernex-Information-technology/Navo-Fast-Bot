@@ -6,6 +6,7 @@ Qo'shiqlarni qidirish natijalarini SongFast uslubida chiqarish xizmati:
   (bot qayta ishga tushsa ham tugmalar eskirmaydi)
 """
 import html
+import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -27,10 +28,16 @@ def format_duration(sec: int) -> str:
     return f"{sec // 60}:{sec % 60:02d}"
 
 
+_HAS_ARTIST_SEP = re.compile(r"\s[-–—]\s")
+
+
 def display_name(track: Dict[str, Any]) -> str:
     """Ro'yxatda ko'rinadigan 'Ijrochi - Qo'shiq' nomi."""
     display = (track.get("display_title") or track.get("title") or "Nomsiz").strip()
     artist = (track.get("artist") or "").strip()
+    # YouTube'da "artist" — bu kanal nomi (masalan "Hajime"); sarlavhada ijrochi allaqachon bo'lsa qo'shmaymiz
+    if track.get("source") == "youtube" and _HAS_ARTIST_SEP.search(display):
+        return display
     if artist and artist.lower() not in display.lower():
         display = f"{artist} - {display}"
     return display

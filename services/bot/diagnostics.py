@@ -1,0 +1,239 @@
+"""
+Server ichidan tizim tekshiruvi (admin /diag buyrug'i uchun).
+Har bir tekshiruv alohida, vaqt chegarasi bilan; maxfiy qiymatlar (cookie, token) hech qachon chiqarilmaydi.
+"""
+import asyncio
+import os
+import subprocess
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from core.config import (
+    COOKIES_FILE,
+    WHISPER_ENABLED,
+    WHISPER_MODEL,
+    YTDLP_PROXY,
+)
+
+TEST_YOUTUBE_URL = "https://www.youtube.com/watch?v=jV-ECJJf19w"
+TEST_QUERY = "Miyagi Kosandra"
+
+
+def _short(text: Any, limit: int = 160) -> str:
+    s = str(text).replace("\n", " ").strip()
+    return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
+def _bin_version(cmd: List[str]) -> str:
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        out = (res.stdout or res.stderr).strip().splitlines()
+        return out[0][:80] if out else f"kod {res.returncode}"
+    except FileNotFoundError:
+        return "❌ o'rnatilmagan"
+    except Exception as e:
+        return f"❌ {_short(e, 60)}"
+
+
+def check_versions() -> List[str]:
+    lines = []
+    try:
+        import yt_dlp
+        lines.append(f"yt-dlp: {yt_dlp.version.__version__}")
+    except Exception as e:
+        lines.append(f"yt-dlp: ❌ {_short(e, 60)}")
+    try:
+        import yt_dlp_ejs  # noqa: F401
+        lines.append("yt-dlp-ejs (JS yechuvchi skriptlar): ✅")
+    except Exception:
+        lines.append("yt-dlp-ejs: ❌ yo'q (yt-dlp[default] o'rnatilmagan)")
+    try:
+        import gallery_dl
+        lines.append(f"gallery-dl: {gallery_dl.version.__version__}")
+    except Exception:
+        lines.append("gallery-dl: ❌ o'rnatilmagan")
+    try:
+        import faster_whisper
+        lines.append(f"faster-whisper: {faster_whisper.__version__}")
+    except Exception:
+        lines.append("faster-whisper: ❌ o'rnatilmagan")
+    lines.append(f"deno: {_bin_version(['deno', '--version'])}")
+    lines.append(f"node: {_bin_version(['node', '--version'])}")
+    lines.append(f"ffmpeg: {_bin_version(['ffmpeg', '-version'])[:40]}")
+    return lines
+
+
+def check_system() -> List[str]:
+    lines = []
+    try:
+        info = {}
+        for ln in Path("/proc/meminfo").read_text().splitlines():
+            k, v = ln.split(":", 1)
+            info[k] = int(v.strip().split()[0]) // 1024
+        lines.append(f"RAM: jami {info.get('MemTotal', 0)} MB, bo'sh {info.get('MemAvailable', 0)} MB, "
+                     f"swap {info.get('SwapTotal', 0)} MB")
+    except Exception as e:
+        lines.append(f"RAM: ❌ {_short(e, 60)}")
+    try:
+        import shutil
+        du = shutil.disk_usage("/app" if Path("/app").exists() else "/")
+        lines.append(f"Disk: bo'sh {du.free // (1024 ** 3)} GB / jami {du.total // (1024 ** 3)} GB")
+    except Exception as e:
+        lines.append(f"Disk: ❌ {_short(e, 60)}")
+    try:
+        load = os.getloadavg()
+        lines.append(f"Yuklama (1/5/15 daq): {load[0]:.2f} / {load[1]:.2f} / {load[2]:.2f}, CPU: {os.cpu_count()}")
+    except Exception:
+        pass
+    return lines
+
+
+def check_cookies() -> List[str]:
+    if not COOKIES_FILE:
+        env_val = os.getenv("COOKIES_FILE", "").strip()
+        if env_val:
+            return [f"COOKIES_FILE={env_val} — ❌ fayl topilmadi"]
+        return ["COOKIES_FILE: ❌ .env da yozilmagan"]
+    path = Path(COOKIES_FILE)
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except Exception as e:
+        return [f"{COOKIES_FILE}: ❌ o'qib bo'lmadi ({_short(e, 60)})"]
+
+    rows = [ln.split("\t") for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
+    yt = [r for r in rows if r and "youtube.com" in r[0]]
+    ig = [r for r in rows if r and "instagram.com" in r[0]]
+    yt_names = {r[5] for r in yt if len(r) > 5}
+    ig_names = {r[5] for r in ig if len(r) > 5}
+    yt_login = bool(yt_names & {"SID", "__Secure-1PSID", "__Secure-3PSID", "LOGIN_INFO"})
+    ig_login = "sessionid" in ig_names
+    return [
+        f"Fayl: {COOKIES_FILE} ({path.stat().st_size} bayt)",
+        f"YouTube cookie: {len(yt)} ta — kirgan akkaunt: {'✅' if yt_login else '❌'}",
+        f"Instagram cookie: {len(ig)} ta — kirgan akkaunt (sessionid): {'✅' if ig_login else '❌'}",
+        f"Proksi: {'bor' if YTDLP_PROXY else 'yo‘q'}",
+    ]
+
+
+async def check_hitmotop() -> List[str]:
+    from services.downloader.http_safe import safe_http_get
+    from services.downloader.music_provider import HITMOTOP_BASE, HTTP_HEADERS, search_hitmotop
+
+    lines = []
+    try:
+        async with safe_http_get(
+            f"{HITMOTOP_BASE}/search?q=Miyagi", headers=HTTP_HEADERS, timeout_sec=12.0, max_redirects=3
+        ) as (resp, final_url):
+            body = await resp.content.read(300_000)
+            lines.append(f"HTTP {resp.status}, {len(body)} bayt, oxirgi manzil: {_short(final_url, 60)}")
+    except Exception as e:
+        lines.append(f"HTTP ❌ {type(e).__name__}: {_short(e)}")
+    try:
+        res = await asyncio.wait_for(search_hitmotop(TEST_QUERY, limit=5), timeout=20)
+        lines.append(f"Qidiruv «{TEST_QUERY}»: {len(res)} ta natija")
+        if res:
+            lines.append(f"1-natija: {_short(res[0].get('artist', '') + ' - ' + res[0].get('title', ''), 70)}")
+    except Exception as e:
+        lines.append(f"Qidiruv ❌ {type(e).__name__}: {_short(e)}")
+    return lines
+
+
+class _CollectLogger:
+    def __init__(self) -> None:
+        self.messages: List[str] = []
+
+    def debug(self, msg: str) -> None:
+        pass
+
+    def info(self, msg: str) -> None:
+        pass
+
+    def warning(self, msg: str) -> None:
+        self.messages.append("⚠️ " + msg)
+
+    def error(self, msg: str) -> None:
+        self.messages.append("❌ " + msg)
+
+
+def _youtube_formats_sync(url: str) -> Tuple[Dict[str, Any], List[str]]:
+    import yt_dlp
+    from services.downloader.ytdlp_engine import get_base_ydl_opts
+
+    collector = _CollectLogger()
+    opts = get_base_ydl_opts("%(id)s.%(ext)s")
+    opts["logger"] = collector
+    opts["skip_download"] = True
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    return info or {}, collector.messages
+
+
+async def check_youtube(url: str = TEST_YOUTUBE_URL) -> List[str]:
+    from services.downloader.ytdlp_engine import search_youtube_videos
+
+    lines = []
+    try:
+        res = await asyncio.wait_for(asyncio.to_thread(search_youtube_videos, TEST_QUERY, 3), timeout=25)
+        lines.append(f"Qidiruv: {len(res)} ta natija")
+    except Exception as e:
+        lines.append(f"Qidiruv ❌ {type(e).__name__}: {_short(e)}")
+
+    try:
+        info, warnings = await asyncio.wait_for(asyncio.to_thread(_youtube_formats_sync, url), timeout=60)
+        formats = info.get("formats") or []
+        audio = [f for f in formats if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")]
+        video = [f for f in formats if f.get("vcodec") not in (None, "none")]
+        lines.append(f"Formatlar: audio {len(audio)} ta, video {len(video)} ta (jami {len(formats)})")
+        lines.append("Yuklab olish: " + ("✅ mumkin" if audio else "❌ audio format yo'q"))
+        for w in warnings[:4]:
+            lines.append(_short(w, 200))
+    except Exception as e:
+        lines.append(f"Formatlar ❌ {_short(e, 260)}")
+    return lines
+
+
+def check_whisper() -> List[str]:
+    from services.recognizer import speech_service
+
+    state = "yuklangan ✅" if speech_service._model is not None else (
+        "❌ yuklab bo'lmadi" if speech_service._model_failed else "hali yuklanmagan (fonda yuklanmoqda)"
+    )
+    return [f"Yoqilgan: {'ha' if WHISPER_ENABLED else 'yo‘q'}, model: {WHISPER_MODEL}, holat: {state}"]
+
+
+async def check_instagram(url: str) -> List[str]:
+    from services.downloader.adapters.instagram_gdl import _run_gdl, parse_gdl_output
+
+    try:
+        raw = await _run_gdl(url, 20, 45)
+        files, errors = parse_gdl_output(raw)
+        lines = [f"gallery-dl: {len(files)} ta fayl topildi"]
+        if files:
+            kinds = ", ".join(sorted({f["kind"].value for f in files}))
+            lines.append(f"Turlari: {kinds}")
+        for err in errors[:3]:
+            lines.append("⚠️ " + _short(err, 200))
+        return lines
+    except Exception as e:
+        return [f"gallery-dl ❌ {type(e).__name__}: {_short(e, 220)}"]
+
+
+async def run_diagnostics(instagram_url: Optional[str] = None) -> str:
+    sections: List[Tuple[str, List[str]]] = [
+        ("🖥 Server", check_system()),
+        ("🧩 Versiyalar", await asyncio.to_thread(check_versions)),
+        ("🍪 Cookie fayli", check_cookies()),
+    ]
+    hitmotop, youtube = await asyncio.gather(check_hitmotop(), check_youtube())
+    sections.append(("🎵 Hitmotop", hitmotop))
+    sections.append(("▶️ YouTube", youtube))
+    sections.append(("🎙 Whisper", check_whisper()))
+    if instagram_url:
+        sections.append(("📸 Instagram", await check_instagram(instagram_url)))
+
+    out = ["🩺 Navo Fast Bot — tizim tekshiruvi", ""]
+    for title, lines in sections:
+        out.append(title)
+        out.extend(f"  • {ln}" for ln in lines)
+        out.append("")
+    return "\n".join(out).strip()

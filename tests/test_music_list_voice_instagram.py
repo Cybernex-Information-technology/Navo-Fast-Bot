@@ -107,6 +107,14 @@ class TestSearchResultsPaging(unittest.TestCase):
         self.assertEqual(self.ss.format_duration(3725), "1:02:05")
         self.assertEqual(self.ss.format_duration(0), "--:--")
 
+    def test_youtube_channel_not_prefixed_when_title_has_artist(self):
+        yt = {"source": "youtube", "title": "Miyagi & Andy Panda - Kosandra (Official Audio)", "artist": "Hajime"}
+        self.assertEqual(self.ss.display_name(yt), "Miyagi & Andy Panda - Kosandra (Official Audio)")
+        yt_plain = {"source": "youtube", "title": "Kosandra", "artist": "Miyagi"}
+        self.assertEqual(self.ss.display_name(yt_plain), "Miyagi - Kosandra")
+        hm = {"source": "hitmotop", "title": "Kosandra", "artist": "Miyagi & Andy Panda"}
+        self.assertEqual(self.ss.display_name(hm), "Miyagi & Andy Panda - Kosandra")
+
     def test_session_roundtrip_through_database(self):
         fake = FakeDB()
         with mock.patch.object(self.ss, "Database", fake):
@@ -364,6 +372,34 @@ class TestInstagramLinkDetection(unittest.TestCase):
             ud.classify_url("https://www.instagram.com/stories/user/3801/"),
             (Platform.INSTAGRAM, ContentHint.STORY),
         )
+
+
+class TestAdminLogBuffer(unittest.TestCase):
+    def test_ring_buffer_keeps_recent_and_filters_noise(self):
+        import logging
+        from core.logbuffer import RingBufferHandler
+
+        buf = RingBufferHandler(capacity=3)
+        lg = logging.getLogger("navo_test_logbuffer")
+        lg.setLevel(logging.INFO)
+        lg.addHandler(buf)
+        noisy = logging.getLogger("aiogram.event")
+        noisy.setLevel(logging.INFO)
+        noisy.addHandler(buf)
+        try:
+            noisy.info("Update is handled")          # shovqin — saqlanmaydi
+            noisy.warning("aiogram muhim ogohlantirish")  # saqlanadi
+            for i in range(4):
+                lg.info("xabar %d", i)
+            lg.error("katta xato")
+        finally:
+            lg.removeHandler(buf)
+            noisy.removeHandler(buf)
+        lines = buf.tail(10)
+        self.assertEqual(len(lines), 3)
+        self.assertIn("katta xato", lines[-1])
+        self.assertFalse(any("Update is handled" in ln for ln in lines))
+        self.assertEqual(len(buf.tail(10, min_level=logging.WARNING)), 1)
 
 
 if __name__ == "__main__":

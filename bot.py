@@ -11,6 +11,7 @@ from aiogram.types import BotCommand, BotCommandScopeDefault
 
 from core.config import BOT_TOKEN
 from core.database import close_db, init_db
+from core.logbuffer import LOG_BUFFER
 from services.bot.handlers import (
     admin_router,
     media_router,
@@ -27,6 +28,7 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     handlers=[
         logging.StreamHandler(sys.stdout),
+        LOG_BUFFER,  # admin /logs buyrug'i uchun oxirgi yozuvlar
     ],
 )
 log = logging.getLogger("navo_main")

@@ -17,6 +17,28 @@ from services.downloader.media_probe import (
 
 log = logging.getLogger("downloader")
 
+
+class _YtdlpLogger:
+    """yt-dlp ogohlantirish va xatolarini Python logging'ga (va /logs buferiga) yo'naltirish."""
+
+    def __init__(self) -> None:
+        self._log = logging.getLogger("yt_dlp")
+
+    def debug(self, msg: str) -> None:
+        pass
+
+    def info(self, msg: str) -> None:
+        pass
+
+    def warning(self, msg: str) -> None:
+        self._log.warning(msg)
+
+    def error(self, msg: str) -> None:
+        self._log.error(msg)
+
+
+YTDLP_LOGGER = _YtdlpLogger()
+
 # Bu xatolarda boshqa YouTube klientlarini qayta urinish foydasiz — darhol failover'ga o'tiladi
 _FATAL_YT_MARKERS = (
     "video unavailable",
@@ -51,6 +73,7 @@ def get_base_ydl_opts(
         "quiet": True,
         # Ogohlantirishlar logga chiqsin (JS runtime, cookie, SABR kabi muammolarni ko'rish uchun)
         "no_warnings": False,
+        "logger": YTDLP_LOGGER,
         "concurrent_fragment_downloads": 8,
         "socket_timeout": 25,
         "retries": 2,
